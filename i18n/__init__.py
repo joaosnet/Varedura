@@ -161,6 +161,23 @@ def get_supported_languages() -> tuple[str, ...]:
     return _SUPPORTED_LANGUAGES
 
 
+def format_datetime(value, fmt: str) -> str:
+    """``strftime`` com a ordem de data do idioma ativo.
+
+    Os formatos do código são escritos em dia/mês/ano (português).  Fora do
+    português a data sai em ISO (ano-mês-dia), que nenhum leitor confunde:
+    ``03/04/2026`` é 3 de abril no Brasil e 4 de março nos EUA.
+    """
+    return value.strftime(date_format(fmt))
+
+
+def date_format(fmt: str) -> str:
+    """Formato ``strftime`` na ordem de data do idioma ativo (ver acima)."""
+    if _current_language != "pt":
+        fmt = fmt.replace("%d/%m/%Y", "%Y-%m-%d").replace("%d/%m", "%m-%d")
+    return fmt
+
+
 def t(key: str, **kwargs) -> str:
     """Translate a key, with optional format arguments.
 

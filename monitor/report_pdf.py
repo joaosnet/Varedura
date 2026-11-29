@@ -17,7 +17,7 @@ from statistics import fmean
 from typing import Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
-from i18n import t
+from i18n import date_format, format_datetime, t
 from monitor.contract_compliance import (
     BELOW,
     INFO,
@@ -545,7 +545,7 @@ def _render_speed_chart(payload: ReportPayload) -> bytes | None:
         pad = datetime.timedelta(minutes=30)
         ax_down.set_xlim(all_times[0] - pad, all_times[0] + pad)
 
-    ax_up.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m %H:%M"))
+    ax_up.xaxis.set_major_formatter(mdates.DateFormatter(date_format("%d/%m %H:%M")))
     fig.autofmt_xdate(rotation=25, ha="right")
     for axis in (ax_down, ax_up):
         axis.tick_params(labelsize=7.5, colors=_TEXT)
@@ -815,7 +815,7 @@ def build_consumer_report_pdf(
 
     footer_text = _strip_app_brand(
         _sanitize_pdf_text(
-            t("pdf.footer_text", date=payload.generated_at.strftime("%d/%m/%Y %H:%M"))
+            t("pdf.footer_text", date=format_datetime(payload.generated_at, "%d/%m/%Y %H:%M"))
         )
     )
     cover_title_clean = _strip_app_brand(_sanitize_pdf_text(t("pdf.cover_title")))
@@ -934,7 +934,7 @@ def build_consumer_report_pdf(
                 y - 2 * mm,
                 34 * mm,
                 6.5 * mm,
-                payload.generated_at.strftime("%d/%m/%Y"),
+                format_datetime(payload.generated_at, "%d/%m/%Y"),
             )
 
             y -= 12 * mm
@@ -973,7 +973,7 @@ def build_consumer_report_pdf(
                 y - 2 * mm,
                 34 * mm,
                 6.5 * mm,
-                payload.generated_at.strftime("%d/%m/%Y"),
+                format_datetime(payload.generated_at, "%d/%m/%Y"),
             )
 
             y -= 12 * mm
@@ -1136,8 +1136,8 @@ def build_consumer_report_pdf(
     )
     _add_id_row(
         "pdf.lbl_period",
-        f"{period_start.strftime('%d/%m/%Y %H:%M:%S')} — "
-        f"{period_end.strftime('%d/%m/%Y %H:%M:%S')}",
+        f"{format_datetime(period_start, '%d/%m/%Y %H:%M:%S')} — "
+        f"{format_datetime(period_end, '%d/%m/%Y %H:%M:%S')}",
     )
     id_rows.append(
         [
@@ -1405,7 +1405,7 @@ def build_consumer_report_pdf(
         ]
         for outage in sorted(evidence.outages, key=lambda o: o.start, reverse=True):
             ending = (
-                outage.end.strftime("%d/%m %H:%M")
+                format_datetime(outage.end, "%d/%m %H:%M")
                 if outage.end is not None
                 else t("contract.outage_ongoing")
             )
@@ -1415,7 +1415,7 @@ def build_consumer_report_pdf(
             out_rows.append(
                 [
                     Paragraph(
-                        _xml(f"{outage.start.strftime('%d/%m/%Y %H:%M')} — {ending}"),
+                        _xml(f"{format_datetime(outage.start, '%d/%m/%Y %H:%M')} — {ending}"),
                         s_td,
                     ),
                     Paragraph(_xml(format_duration(outage.seconds(payload.generated_at))), s_td),
@@ -1463,7 +1463,7 @@ def build_consumer_report_pdf(
             )
             tk_rows.append(
                 [
-                    Paragraph(_xml(ticket.opened_at.strftime("%d/%m/%Y %H:%M")), s_td),
+                    Paragraph(_xml(format_datetime(ticket.opened_at, "%d/%m/%Y %H:%M")), s_td),
                     Paragraph(_xml(t(f"contract.channel_{ticket.channel}")), s_td),
                     Paragraph(_xml(ticket.protocol or t("contract.ticket_no_protocol")), s_td),
                     Paragraph(_xml(status_lbl), s_td),
@@ -1569,7 +1569,7 @@ def build_consumer_report_pdf(
             sp_rows.append(
                 [
                     Paragraph(str(idx), s_td_right),
-                    Paragraph(_xml(sample.timestamp.strftime("%d/%m %H:%M")), s_td),
+                    Paragraph(_xml(format_datetime(sample.timestamp, "%d/%m %H:%M")), s_td),
                     Paragraph(_xml((sample.provider or "—")[:18]), s_td),
                     Paragraph(_xml(_medium_label(sample.network_kind)), s_td),
                     Paragraph(f"{sample.down_mbps:.1f} Mbps", s_td_right),
@@ -1729,7 +1729,7 @@ def build_consumer_report_pdf(
                 st_hex = _RED if is_to else _AMBER
                 an_rows.append(
                     [
-                        Paragraph(_xml(ts.strftime("%d/%m/%Y %H:%M:%S")), s_td),
+                        Paragraph(_xml(format_datetime(ts, "%d/%m/%Y %H:%M:%S")), s_td),
                         Paragraph(
                             f"{loc:.1f} ms" if loc is not None else "TIMEOUT", s_td_right
                         ),
@@ -1821,14 +1821,14 @@ def build_consumer_report_pdf(
         qs = payload.quota_status
         story.append(Spacer(1, 3 * mm))
         story.append(Paragraph(_xml(t("pdf.sec_quota")), s_section))
-        cycle_end = (qs.cycle.end - datetime.timedelta(days=1)).strftime("%d/%m/%Y")
+        cycle_end = format_datetime(qs.cycle.end - datetime.timedelta(days=1), "%d/%m/%Y")
         quota_items = [
             t("pdf.quota_plan", gb=f"{qs.quota_gb:.2f}"),
             t("pdf.quota_used", gb=f"{qs.used_gb:.2f}", pct=f"{qs.used_pct:.1f}"),
             t("pdf.quota_remaining", gb=f"{qs.remaining_gb:.2f}"),
             t(
                 "pdf.quota_cycle",
-                start=qs.cycle.start.strftime("%d/%m/%Y"),
+                start=format_datetime(qs.cycle.start, "%d/%m/%Y"),
                 end=cycle_end,
                 days=qs.days_left,
             ),

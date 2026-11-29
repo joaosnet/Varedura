@@ -15,7 +15,7 @@ import datetime
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from i18n import t
+from i18n import format_datetime, t
 from monitor.contract_compliance import (
     BELOW,
     INFO,
@@ -185,13 +185,13 @@ def _row(check: ClauseCheck, wired_only: bool) -> ContractRow:
                 projected=f"{float(v['projected']):.1f}",  # type: ignore[arg-type]
             )
     elif cid == "validity":
-        required = t("contract.req_validity", end=v["end"].strftime(_DATE))  # type: ignore[union-attr]
+        required = t("contract.req_validity", end=format_datetime(v["end"], _DATE))  # type: ignore[union-attr]
         measured = t("contract.meas_validity", days=v["days_left"])
     elif cid == "fidelity":
         required = t(
             "contract.req_fidelity",
             months=v["months_total"],
-            end=v["end"].strftime(_DATE),  # type: ignore[union-attr]
+            end=format_datetime(v["end"], _DATE),  # type: ignore[union-attr]
         )
         if v["active"]:
             measured = t(
@@ -331,8 +331,8 @@ def build_contract_panel(
     subtitle = t(
         "contract.subtitle",
         plan=profile.name,
-        start=report.window_start.strftime("%d/%m"),
-        end=end.strftime("%d/%m"),
+        start=format_datetime(report.window_start, "%d/%m"),
+        end=format_datetime(end, "%d/%m"),
         reference=t(f"contract.preset_{report.preset_id}"),
     )
     notes: list[str] = []
@@ -384,7 +384,7 @@ def outage_lines(outages: Iterable[Outage], now: datetime.datetime | None = None
             else t("contract.outage_ongoing")
         )
         lines.append(
-            f"{outage.start.strftime('%d/%m/%Y %H:%M')} - {ending}  "
+            f"{format_datetime(outage.start, '%d/%m/%Y %H:%M')} - {ending}  "
             f"{format_duration(outage.seconds(now)):>10}  {scope}"
         )
     return lines
@@ -397,7 +397,7 @@ def ticket_lines(tickets: Iterable[Ticket]) -> list[str]:
             "contract.ticket_open" if ticket.status == STATUS_OPEN else "contract.ticket_resolved"
         )
         parts = [
-            ticket.opened_at.strftime("%d/%m/%Y %H:%M"),
+            format_datetime(ticket.opened_at, "%d/%m/%Y %H:%M"),
             t(f"contract.channel_{ticket.channel}"),
             ticket.protocol or t("contract.ticket_no_protocol"),
             status,
@@ -450,8 +450,8 @@ def complaint_text(profile: PlanProfile, evidence: Evidence) -> str:
         t(
             "contract.msg_intro",
             plano=profile.plano or profile.name,
-            start=report.window_start.strftime(_DATE),
-            end=end.strftime(_DATE),
+            start=format_datetime(report.window_start, _DATE),
+            end=format_datetime(end, _DATE),
         )
     ]
     for cid in ("download", "upload", "latency", "jitter", "loss", "availability"):

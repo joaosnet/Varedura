@@ -353,8 +353,8 @@ def set_cron_enabled(enabled: bool) -> tuple[bool, str]:
 
 def _windows_task_run() -> str:
     """Linha de comando da tarefa: ``pythonw`` para não piscar uma janela."""
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    runner = pythonw if pythonw.exists() else Path(sys.executable)
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    runner = pythonw if os.path.exists(pythonw) else sys.executable
     return f'"{runner}" -m monitor.auto_speed --scheduled'
 
 
