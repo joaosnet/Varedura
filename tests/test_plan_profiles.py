@@ -194,3 +194,43 @@ def test_detect_active_network_on_android_mobile_and_hidden_ssid(monkeypatch):
     outputs["ip"] = "1.1.1.1 via 10.64.64.64 dev rmnet0 src 10.11.12.13"
     mobile = real_detect_active_network()
     assert (mobile.kind, mobile.gateway) == (NetworkKind.MOBILE, "")
+
+
+def test_plan_profile_contract_fields_and_unmeasured_upload_and_apply_profile():
+    from monitor.plan_profiles import apply_profile
+    from monitor.speed_tester import speed_config
+
+    prof = PlanProfile.from_dict(
+        {
+            "id": "c1",
+            "name": "Fibra",
+            "down_mbps": 500,
+            "up_mbps": 250,
+            "contract_number": "C" * 80,
+            "installation_address": "R" * 200,
+            "reference_preset": "custom",
+            "ref_avg_pct": 92,
+        }
+    )
+    assert prof is not None
+    assert len(prof.contract_number) == 60
+    assert len(prof.installation_address) == 160
+    assert prof.to_dict()["contract_number"] == "C" * 60
+
+    verdict = evaluate_speed(prof, [_sample(480, 0), _sample(490, 0)], average_min_pct=80)
+    assert verdict.avg_up == 0.0
+    assert verdict.min_up == 0.0
+    assert verdict.max_up == 0.0
+    assert verdict.pct_up is None
+    assert verdict.status == "ok"
+
+    measure_only = PlanProfile.from_dict(
+        {"name": "Only", "down_mbps": 100, "reference_preset": "measure_only"}
+    )
+    try:
+        apply_profile(prof)
+        assert speed_config.percentual_minimo == 92.0
+        apply_profile(measure_only)
+        assert speed_config.percentual_minimo == 0.0
+    finally:
+        apply_profile(None)

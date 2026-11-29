@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -70,22 +73,65 @@ def cleanup_label_key(step_key: str) -> str:
     return step_key
 
 
+_PREFS_LOCK = threading.RLock()
+
+
+def _read_prefs_strict() -> dict:
+    """Read preferences JSON strictly, raising on unreadable or corrupt non-empty data."""
+    if not PREFS_FILE.exists():
+        return {}
+    raw = PREFS_FILE.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Preferences JSON root must be an object")
+    return data
+
+
+def _write_prefs_atomic(data: dict) -> None:
+    """Atomically write preferences JSON via a unique temp file in the same directory."""
+    PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=PREFS_FILE.name + ".",
+        suffix=".tmp",
+        dir=str(PREFS_FILE.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, PREFS_FILE)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def load_prefs() -> dict:
     """Load all preferences from disk."""
-    try:
-        if PREFS_FILE.exists():
-            return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {}
+    with _PREFS_LOCK:
+        try:
+            return _read_prefs_strict()
+        except Exception:
+            return {}
 
 
 def save_prefs(data: dict) -> None:
-    """Save preferences to disk."""
-    try:
-        PREFS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    """Save preferences to disk atomically, refusing to overwrite corrupt JSON."""
+    with _PREFS_LOCK:
+        if PREFS_FILE.exists():
+            _read_prefs_strict()
+        _write_prefs_atomic(data)
+
+
+def update_prefs(mutator: Callable[[dict], dict | None]) -> dict:
+    """Atomically read, mutate and persist preferences under the module lock."""
+    with _PREFS_LOCK:
+        data = _read_prefs_strict()
+        updated = mutator(data)
+        result = dict(updated) if isinstance(updated, dict) else data
+        _write_prefs_atomic(result)
+        return result
 
 
 def load_git_autoupdate_pref(default: bool = True) -> bool:
@@ -96,9 +142,7 @@ def load_git_autoupdate_pref(default: bool = True) -> bool:
 
 def save_git_autoupdate_pref(enabled: bool) -> None:
     """Save Git auto-update preference to disk."""
-    data = load_prefs()
-    data["git_autoupdate"] = bool(enabled)
-    save_prefs(data)
+    update_prefs(lambda data: data.__setitem__("git_autoupdate", bool(enabled)))
 
 
 def load_dark_theme_pref(default: bool = True) -> bool:
@@ -108,9 +152,7 @@ def load_dark_theme_pref(default: bool = True) -> bool:
 
 
 def save_dark_theme_pref(dark: bool) -> None:
-    data = load_prefs()
-    data["dark_theme"] = bool(dark)
-    save_prefs(data)
+    update_prefs(lambda data: data.__setitem__("dark_theme", bool(dark)))
 
 
 def load_git_last_check() -> float:
@@ -124,9 +166,38 @@ def load_git_last_check() -> float:
 
 def save_git_last_check(ts: float) -> None:
     """Persist timestamp of the last Git update check."""
-    data = load_prefs()
-    data["git_last_check"] = float(ts)
-    save_prefs(data)
+    update_prefs(lambda data: data.__setitem__("git_last_check", float(ts)))
+
+
+def load_consumer_info() -> dict[str, str]:
+    """Load optional consumer identification (name & document) for PDF reports."""
+    raw = load_prefs().get("consumer", {})
+    if not isinstance(raw, dict):
+        return {"name": "", "document": ""}
+    return {
+        "name": str(raw.get("name", "") or "").strip()[:120],
+        "document": str(raw.get("document", "") or "").strip()[:40],
+    }
+
+
+def save_consumer_info(name: str, document: str) -> None:
+    """Persist optional consumer identification for PDF reports."""
+    payload = {
+        "name": str(name or "").strip()[:120],
+        "document": str(document or "").strip()[:40],
+    }
+    update_prefs(lambda data: data.__setitem__("consumer", payload))
+
+
+def load_export_dir_pref() -> str:
+    """Load the last chosen PDF/CSV export folder path, or empty string."""
+    raw = load_prefs().get("export_dir", "")
+    return str(raw or "").strip()
+
+
+def save_export_dir_pref(path: str) -> None:
+    """Persist the user's chosen PDF/CSV export folder path."""
+    update_prefs(lambda data: data.__setitem__("export_dir", str(path or "").strip()))
 
 
 # Network preferences are intentionally plain data.  Keeping migration here
@@ -169,6 +240,8 @@ NETWORK_DEFAULTS: dict[str, object] = {
     "active_profile_id": "",
     # Teste de velocidade automático: intervalo em minutos (0 = desligado).
     "auto_speed_minutes": 0,
+    # Só testa dentro da janela de medição da régua do plano (ex.: 10h-22h).
+    "auto_speed_peak_only": False,
 }
 
 
@@ -331,6 +404,7 @@ def load_network_config() -> dict:
     from monitor.auto_speed import normalize_minutes
 
     config["auto_speed_minutes"] = normalize_minutes(config.get("auto_speed_minutes", 0))
+    config["auto_speed_peak_only"] = bool(config.get("auto_speed_peak_only", False))
     active_id = str(config.get("active_profile_id", "") or "")
     config["active_profile_id"] = (
         active_id if any(item.id == active_id for item in profiles) else ""
@@ -362,16 +436,18 @@ def load_network_config() -> dict:
 
 def save_network_config(config: dict) -> None:
     """Persist the network configuration (schema v4) with the other prefs."""
-    data = load_prefs()
-    current = data.get("network", {})
-    if not isinstance(current, dict):
-        current = {}
-    current.update({k: config[k] for k in NETWORK_DEFAULTS if k in config})
-    current["network_schema_version"] = NETWORK_SCHEMA_VERSION
-    # v3 is authoritative; keep no stale scalar target on disk.
-    current.pop("external_host", None)
-    data["network"] = current
-    save_prefs(data)
+
+    def _mutate(data: dict) -> None:
+        current = data.get("network", {})
+        if not isinstance(current, dict):
+            current = {}
+        current.update({k: config[k] for k in NETWORK_DEFAULTS if k in config})
+        current["network_schema_version"] = NETWORK_SCHEMA_VERSION
+        # v3 is authoritative; keep no stale scalar target on disk.
+        current.pop("external_host", None)
+        data["network"] = current
+
+    update_prefs(_mutate)
 
 
 def load_cleanup_steps() -> dict[str, bool] | None:
@@ -381,9 +457,7 @@ def load_cleanup_steps() -> dict[str, bool] | None:
 
 def save_cleanup_steps(steps: dict[str, bool]) -> None:
     """Save cleanup step preferences."""
-    data = load_prefs()
-    data["cleanup_steps"] = steps
-    save_prefs(data)
+    update_prefs(lambda data: data.__setitem__("cleanup_steps", steps))
 
 
 def get_cleanup_steps() -> dict[str, bool]:
@@ -718,10 +792,12 @@ def anatel_minimums() -> tuple[float, float]:
     try:
         from monitor.speed_tester import speed_config
 
+        if speed_config.percentual_minimo <= 0:
+            return (0.0, 0.0)
         factor = speed_config.percentual_minimo / 100
         return (
-            speed_config.velocidade_contratada_down * factor,
-            speed_config.velocidade_contratada_up * factor,
+            max(0.0, speed_config.velocidade_contratada_down * factor),
+            max(0.0, speed_config.velocidade_contratada_up * factor),
         )
     except Exception:
         return (0.0, 0.0)

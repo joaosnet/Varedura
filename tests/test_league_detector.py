@@ -307,3 +307,83 @@ def test_live_api_mapping_must_contain_numeric_game_time():
     result = detector.poll()
     assert result.state is LeagueDetectorState.API_UNAVAILABLE
     assert "active match" in result.detail
+
+
+def test_game_process_detection_ignores_client_markers_in_trailing_args():
+    real_game = _Process(
+        name="League of Legends.exe",
+        cmdline=(
+            "C:/Riot/League of Legends.exe",
+            "8394",
+            "LeagueClient.exe",
+            "--riotclient-auth-token=secret",
+        ),
+        connections=[_udp()],
+    )
+    wine_game = _Process(
+        name="wine64-preloader",
+        cmdline=(
+            "wine64-preloader",
+            "C:/Riot/League of Legends.exe",
+            "LeagueClient.exe",
+            "--riotclient-port=1234",
+        ),
+        connections=[_udp("8.8.8.8", 7002)],
+    )
+    client_render = _Process(
+        name="LeagueClientUxRender.exe",
+        cmdline=("C:/Riot/LeagueClientUxRender.exe", "--type=renderer"),
+        connections=[_udp("9.9.9.9", 7003)],
+    )
+    assert _detector([real_game]).poll().candidate_count == 1
+    assert _detector([wine_game], system="Linux").poll().candidate_count == 1
+    assert _detector([client_render]).poll().candidate_count == 0
+
+
+def test_direct_poll_still_works_after_start_and_stop():
+    detector = _detector([_Process(connections=[_udp()])])
+    seen = threading.Event()
+    detector.start(lambda _result: seen.set(), interval=0.25)
+    assert seen.wait(1.5)
+    detector.stop()
+
+    first = detector.poll()
+    second = detector.poll()
+    assert first.state in {
+        LeagueDetectorState.ACTIVE_PENDING,
+        LeagueDetectorState.ACTIVE,
+    }
+    assert second.state is LeagueDetectorState.ACTIVE
+    assert second.endpoint is not None
+    assert second.endpoint.session_id == "session123"
+
+
+def test_session_id_is_persisted_before_creating_endpoint():
+    counter = {"n": 0}
+    polls = {"count": 0}
+    detector_holder = {}
+
+    def next_id():
+        counter["n"] += 1
+        return f"sid_{counter['n']}"
+
+    def proc_iter():
+        polls["count"] += 1
+        if polls["count"] == 2:
+            with detector_holder["det"]._lock:
+                detector_holder["det"]._session_id = None
+        return [_Process(connections=[_udp()])]
+
+    detector = LeagueMatchDetector(
+        live_client_probe=lambda: {"gameTime": 5.0},
+        process_iter=proc_iter,
+        system="Windows",
+        session_id_factory=next_id,
+    )
+    detector_holder["det"] = detector
+    detector.poll()
+    result = detector.poll()
+    assert result.state is LeagueDetectorState.ACTIVE
+    assert result.endpoint is not None
+    assert result.endpoint.session_id == "sid_2"
+    assert detector._session_id == result.endpoint.session_id

@@ -7,6 +7,7 @@ bounding boxes, confidence scores, and class labels for persons, vehicles, and p
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,6 +131,7 @@ class YOLONanoDetector(ObjectDetector):
         self._input_shape = (1, 3, 640, 640)
         self._next_track_id = 1
         self._tracks: Dict[int, Detection] = {}
+        self._lock = threading.RLock()
 
         if use_onnx and self.model_path and self.model_path.exists():
             try:
@@ -204,37 +206,46 @@ class YOLONanoDetector(ObjectDetector):
 
         # Apply Non-Maximum Suppression
         filtered_dets = nms(raw_detections, iou_threshold=0.45)
-        # Assign simple Euclidean object tracking IDs
-        assigned_dets = self._assign_tracking_ids(filtered_dets)
+        # Assign 1-to-1 greedy object tracking IDs under lock
+        with self._lock:
+            assigned_dets = self._assign_tracking_ids(filtered_dets)
 
         duration_ms = (time.time() - start_time) * 1000.0
         _log.debug("Inference completed in %.2fms, found %d detections", duration_ms, len(assigned_dets))
         return assigned_dets
 
     def _assign_tracking_ids(self, detections: List[Detection]) -> List[Detection]:
-        """Simple greedy IoU / Euclidean tracker across consecutive frames."""
-        matched: List[Detection] = []
-        new_tracks: Dict[int, Detection] = {}
+        """1-to-1 greedy IoU tracker across consecutive frames."""
+        with self._lock:
+            if not detections:
+                self._tracks = {}
+                return []
 
-        for det in detections:
-            best_id: Optional[int] = None
-            best_iou = 0.25  # Minimum IoU to match existing track
+            candidates: List[Tuple[float, int, int]] = []
+            for det_idx, det in enumerate(detections):
+                for track_id, prev_det in self._tracks.items():
+                    if prev_det.class_id == det.class_id:
+                        iou_val = compute_iou(det.bbox, prev_det.bbox)
+                        if iou_val > 0.25:
+                            candidates.append((iou_val, det_idx, track_id))
 
-            for track_id, prev_det in self._tracks.items():
-                if prev_det.class_id == det.class_id:
-                    iou_val = compute_iou(det.bbox, prev_det.bbox)
-                    if iou_val > best_iou:
-                        best_iou = iou_val
-                        best_id = track_id
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            used_dets: set[int] = set()
+            used_tracks: set[int] = set()
+            for _iou_val, det_idx, track_id in candidates:
+                if det_idx in used_dets or track_id in used_tracks:
+                    continue
+                detections[det_idx].track_id = track_id
+                used_dets.add(det_idx)
+                used_tracks.add(track_id)
 
-            if best_id is not None:
-                det.track_id = best_id
-            else:
-                det.track_id = self._next_track_id
-                self._next_track_id += 1
+            new_tracks: Dict[int, Detection] = {}
+            for det_idx, det in enumerate(detections):
+                if det_idx not in used_dets:
+                    det.track_id = self._next_track_id
+                    self._next_track_id += 1
+                assert det.track_id is not None
+                new_tracks[det.track_id] = det
 
-            new_tracks[det.track_id] = det
-            matched.append(det)
-
-        self._tracks = new_tracks
-        return matched
+            self._tracks = new_tracks
+            return list(detections)

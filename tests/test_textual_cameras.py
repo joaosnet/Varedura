@@ -266,6 +266,8 @@ async def test_cameras_open_port_saved_without_credential(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cameras_rtsp_snapshot_mpv_and_copy(monkeypatch):
+    from contextlib import nullcontext
+
     monkeypatch.setattr("cli.textual_cameras.detectar_redes", lambda: [])
     monkeypatch.setattr("cli.textual_cameras.geolocalizar", lambda *a, **k: None)
 
@@ -280,6 +282,7 @@ async def test_cameras_rtsp_snapshot_mpv_and_copy(monkeypatch):
         app.query_one("#cameras-subtabs", TabbedContent).active = "tab-rtsp"
         await pilot.pause()
 
+        monkeypatch.setattr(app, "suspend", lambda: nullcontext())
         monkeypatch.setattr(
             "cli.textual_cameras.capturar_e_abrir_snapshot",
             lambda url, destino, timeout=10.0: snaps.append((url, destino))
@@ -370,6 +373,9 @@ async def test_cameras_rede_action_bar_and_empty_selection(monkeypatch):
         tabela.add_row("192.168.1.50", "ok", "admin", "/ch1", "720p", "h264", key="192.168.1.50")
         await pilot.pause()
 
+        from contextlib import nullcontext
+
+        monkeypatch.setattr(app, "suspend", lambda: nullcontext())
         for btn_id in ("#btn-rede-snap", "#btn-rede-mpv", "#btn-rede-copy"):
             app.query_one(btn_id).scroll_visible(animate=False)
             await pilot.pause()
@@ -601,3 +607,148 @@ async def test_cameras_responsive_no_clipping_across_viewports(
                     assert r.height >= 6, (
                         f"{width}x{height} {subtab_id} #{wid.id} short: h={r.height}"
                     )
+
+
+@pytest.mark.asyncio
+async def test_cameras_mpv_suspend_not_supported_notifies_without_blocking(monkeypatch):
+    monkeypatch.setattr("cli.textual_cameras.detectar_redes", lambda: [])
+    monkeypatch.setattr("cli.textual_cameras.geolocalizar", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "cli.textual_cameras.comando_mpv_terminal",
+        lambda url: ["mpv", "--vo=tct", url],
+    )
+    ran = []
+    monkeypatch.setattr(
+        "cli.textual_cameras.subprocess.run",
+        lambda *a, **k: ran.append(a),
+    )
+
+    app = VareduraTextualApp()
+    notices = []
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        await open_cameras(app, pilot)
+        monkeypatch.setattr(
+            app,
+            "notify",
+            lambda msg, **kw: notices.append((str(msg), kw.get("severity"))),
+        )
+        app._abrir_mpv_terminal("rtsp://192.168.1.10:554/stream1")
+        assert ran == []
+        assert notices and notices[-1][1] == "warning"
+
+
+@pytest.mark.asyncio
+async def test_cameras_rich_markup_escaping_and_action_cam_log_tab_guard(monkeypatch):
+    from rtsp import geo, rede, regioes, scanner, video
+
+    regioes.salvar_regioes(
+        [
+            regioes.Regiao("[Cam] & Portão [red]", regioes.TIPO_CAMERA, "192.168.1.50", 554),
+            regioes.Regiao("CIDR Bad", regioes.TIPO_REDE, "not-a-cidr", 554),
+        ]
+    )
+    monkeypatch.setattr(
+        "cli.textual_cameras.detectar_redes",
+        lambda: [rede.RedeLocal(base="192.168.1", ip_local="192.168.1.2", primaria=True)],
+    )
+    monkeypatch.setattr(
+        "cli.textual_cameras.geolocalizar",
+        lambda host="": geo.Geo(lat=-1.4, lon=-48.4, cidade="[Belém]", pais="BR", query="1.2.3.4"),
+    )
+
+    app = VareduraTextualApp()
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.pause()
+        # action_cam_log must be a no-op when main tab is NOT cameras
+        opened = []
+        monkeypatch.setattr(
+            "cli.textual_cameras.open_file_or_url",
+            lambda target: opened.append(target) or True,
+        )
+        app.action_cam_log()
+        assert opened == []
+
+        await open_cameras(app, pilot)
+        await wait_until(lambda: bool(list(app.query("#card-regiao-0"))), pilot)
+        # No MarkupError on region label or geo label
+        await pilot.pause()
+
+        # _worker_rtsp escapes [rtsp @ 0x1] in output without MarkupError
+        monkeypatch.setattr(
+            "cli.textual_cameras.testar_rtsp",
+            lambda url, u, p: scanner.ResultadoRTSP(url, True, 200, "[rtsp @ 0x1] OK"),
+        )
+        monkeypatch.setattr(
+            "cli.textual_cameras.validar_stream",
+            lambda url: video.InfoStream(url, False, mensagem="[bad] failed"),
+        )
+        app.query_one("#cameras-subtabs", TabbedContent).active = "tab-rtsp"
+        await pilot.pause()
+        app.query_one("#rtsp-url", Input).value = "rtsp://[::1]:8554/live"
+        app.query_one("#rtsp-user", Input).value = ""
+        app.query_one("#rtsp-pass", Input).value = "  pw with space  "
+        # Password must NOT be stripped, and IPv6/password-only creds must work
+        url_built = app._url_rtsp_unica()
+        assert url_built == "rtsp://:%20%20pw%20with%20space%20%20@[::1]:8554/live"
+        app._run_rtsp()
+        await wait_until(
+            lambda: "rtsp @ 0x1" in str(app.query_one("#rtsp-saida", Static).render()),
+            pilot,
+        )
+
+
+@pytest.mark.asyncio
+async def test_cameras_port_validation_cursor_guards_and_scan_cancel(monkeypatch):
+    from textual.worker import WorkerState
+
+    monkeypatch.setattr("cli.textual_cameras.detectar_redes", lambda: [])
+    monkeypatch.setattr("cli.textual_cameras.geolocalizar", lambda *a, **k: None)
+
+    app = VareduraTextualApp()
+    warnings = []
+    async with app.run_test(size=(120, 50)) as pilot:
+        await pilot.pause()
+        await open_cameras(app, pilot)
+        orig_notify = app.notify
+        monkeypatch.setattr(
+            app,
+            "notify",
+            lambda msg, **kw: warnings.append(str(msg))
+            if kw.get("severity") == "warning"
+            else orig_notify(msg, **kw),
+        )
+
+        # Invalid region port (out of 1..65535)
+        app.query_one("#regiao-rotulo", Input).value = "Test"
+        app.query_one("#regiao-endereco", Input).value = "192.168.1.50"
+        app.query_one("#regiao-porta", Input).value = "70000"
+        await app._add_regiao()
+        assert warnings and app._regioes == []
+
+        # cursor_row < 0 guards on credential/ip delete
+        app._vault.append(app._vault[0] if app._vault else type("P", (), {"usuario": "u", "senha": "p"})())
+        tbl_cred = app.query_one("#cred-tabela", DataTable)
+        tbl_cred.add_row("u", "*", key="0")
+        monkeypatch.setattr(DataTable, "cursor_row", property(lambda self: -1))
+        warnings.clear()
+        app._del_credencial()
+        assert warnings
+
+        app._conhecidos["192.168.1.99"] = type(
+            "C", (), {"usuario": "u", "caminho": "/", "resolucao": "—", "codec": None}
+        )()
+        app._refresh_ips_tabela()
+        warnings.clear()
+        app._esquecer_ip()
+        assert warnings
+        monkeypatch.undo()
+
+        # WorkerState.CANCELLED cleans up radar and scan-feedback
+        app._preparar_scan(10)
+        fake_worker = type("W", (), {"group": "cameras-scan", "name": "scan", "error": None})()
+        app._active_scan_worker = fake_worker
+        app._cameras_on_worker_state(
+            type("E", (), {"worker": fake_worker, "state": WorkerState.CANCELLED})()
+        )
+        assert app.query_one("#scan-feedback").has_class("oculto")

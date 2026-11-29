@@ -179,3 +179,108 @@ def test_descobrir_stream_tolera_um_timeout_e_para_no_limite(monkeypatch):
     )
     assert res is None
     assert len(chamadas) == 2
+
+
+def test_abrir_stream_ffplay_flags_drains_stderr_and_redacts_errors(monkeypatch):
+    import io
+
+    popen_calls = []
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            popen_calls.append((cmd, kwargs))
+            self.returncode = 1
+            self.stderr = io.StringIO(
+                "Error opening rtsp://admin:SuperSecret@192.168.1.10:554/stream1: 401 Unauthorized\n"
+            )
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr(video, "detectar_player", lambda: ("ffplay", "/usr/bin/ffplay"))
+    monkeypatch.setattr(video.subprocess, "Popen", FakePopen)
+
+    proc = video.abrir_stream("rtsp://admin:SuperSecret@192.168.1.10:554/stream1", titulo="Cam1")
+    assert proc is not None
+    cmd, kwargs = popen_calls[0]
+    assert "-loglevel" in cmd and cmd[cmd.index("-loglevel") + 1] == "error"
+    assert "-nostats" in cmd
+    assert kwargs["stdin"] is video.subprocess.DEVNULL
+
+    err = video.erro_se_morreu(proc)
+    assert err is not None
+    assert "SuperSecret" not in err
+    assert "rtsp://<redacted>" in err
+    assert proc.stderr.closed
+
+
+def test_android_player_skips_uninstalled_vlc_and_falls_back_from_am_error(monkeypatch):
+    monkeypatch.setattr(video, "is_android", lambda: True)
+    monkeypatch.setattr(video.Path, "exists", lambda _self: False)
+
+    bins = {
+        "pm": "/system/bin/pm",
+        "am": "/system/bin/am",
+        "termux-open": "/usr/bin/termux-open",
+        "mpv": "/usr/bin/mpv",
+    }
+    monkeypatch.setattr(video.shutil, "which", lambda name: bins.get(name))
+
+    # pm reports VLC not installed -> skip vlc-android, pick termux-open
+    monkeypatch.setattr(
+        video.subprocess,
+        "run",
+        lambda cmd, **kwargs: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    assert video.detectar_player() == ("termux-open", "/usr/bin/termux-open")
+
+    # Even if vlc-android was picked, am printing Error: falls back to termux-open
+    monkeypatch.setattr(video, "detectar_player", lambda: ("vlc-android", "/system/bin/am"))
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            self.cmd = cmd
+            self.returncode = 0
+            self.stderr = None
+
+        def communicate(self, timeout=None):
+            if self.cmd[0] == "/system/bin/am":
+                return ("Error: Activity not started, unable to resolve Intent", "")
+            return ("", "")
+
+    monkeypatch.setattr(video.subprocess, "Popen", FakeProc)
+    proc = video.abrir_stream("rtsp://cam/1")
+    assert proc is not None
+    assert len(spawned) == 2
+    assert spawned[1][0][0] == "/usr/bin/termux-open"
+
+    # mpv-tct must NEVER be spawned invisibly in abrir_stream()
+    monkeypatch.setattr(video, "detectar_player", lambda: ("mpv-tct", "/usr/bin/mpv"))
+    assert video.abrir_stream("rtsp://cam/1") is None
+
+
+def test_salvar_snapshot_flags_and_verifies_nonempty_file(monkeypatch, tmp_path):
+    calls = []
+    dest = tmp_path / "snap.jpg"
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(video.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr(video.subprocess, "run", fake_run)
+
+    # returncode 0 but file missing or empty -> False
+    assert video.salvar_snapshot("rtsp://cam/1", str(dest), timeout=3.0) is False
+    dest.write_bytes(b"")
+    assert video.salvar_snapshot("rtsp://cam/1", str(dest), timeout=3.0) is False
+
+    cmd, kwargs = calls[0]
+    assert "-nostdin" in cmd
+    assert "-timeout" in cmd and cmd[cmd.index("-timeout") + 1] == "3000000"
+    assert kwargs["stdin"] is video.subprocess.DEVNULL
+
+    dest.write_bytes(b"\xff\xd8\xff\xd9")
+    assert video.salvar_snapshot("rtsp://cam/1", str(dest), timeout=3.0) is True

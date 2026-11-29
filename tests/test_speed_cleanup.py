@@ -282,3 +282,67 @@ def test_sane_ping_discards_absurd_latency():
     assert _sane_ping(23.5, 18.4) == 23.5
     assert _sane_ping(1200061.0, None) == 0.0
     assert _sane_ping("lixo", -3) == 0.0
+
+
+def test_single_test_fallback_orders_http_before_selenium_and_reports_failures(monkeypatch):
+    import datetime as _dt
+    from monitor.speed_tester import SpeedTestResult
+
+    tester = ContinuousSpeedTester(SpeedTestConfig(total_timeout_seconds=30.0))
+    monkeypatch.setattr(
+        tester,
+        "_available_provider_ids",
+        lambda: [
+            ("simet", "SIMET/NIC.br"),
+            ("speedtest", "Speedtest.net"),
+            ("cloudflare", "Cloudflare"),
+            ("brasil_banda_larga", "BrasilBandaLarga"),
+            ("mlab", "M-Lab NDT7"),
+            ("fast", "Fast.com"),
+        ],
+    )
+    monkeypatch.setattr(tester, "_next_provider", lambda: ("simet", "SIMET/NIC.br"))
+
+    tried: list[str] = []
+
+    def fake_run(provider_id: str, *, deadline: float | None = None):
+        tried.append(provider_id)
+        if provider_id == "fast":
+            return SpeedTestResult(200.0, 100.0, 10.0, "CDN", _dt.datetime.now(), "Fast.com")
+        tester.stats.last_error = f"{provider_id}-err"
+        return None
+
+    monkeypatch.setattr(tester, "_run_provider_process", fake_run)
+    res = tester.run_once()
+    assert res is not None and res.provider_name == "Fast.com"
+    assert tried == ["simet", "cloudflare", "mlab", "fast"]
+
+    # Quando todos falham, erro lista os provedores que falharam.
+    tried.clear()
+    monkeypatch.setattr(
+        tester,
+        "_run_provider_process",
+        lambda pid, *, deadline=None: (
+            tried.append(pid),
+            setattr(tester.stats, "last_error", "timeout"),
+            None,
+        )[-1],
+    )
+    assert tester.run_once() is None
+    assert tried == ["simet", "cloudflare", "mlab", "fast", "speedtest", "brasil_banda_larga"]
+    err = tester.get_stats_snapshot()["last_error"] or ""
+    assert "SIMET/NIC.br" in err and "Cloudflare" in err
+
+    # Cancelamento interrompe imediatamente sem tentar o próximo provedor.
+    tried.clear()
+
+    def cancel_on_first(pid: str, *, deadline: float | None = None):
+        tried.append(pid)
+        tester.cancel_current_test()
+        tester.stats.last_error = "Teste cancelado"
+        return None
+
+    monkeypatch.setattr(tester, "_run_provider_process", cancel_on_first)
+    assert tester.run_once() is None
+    assert tried == ["simet"]
+    assert tester.get_stats_snapshot()["last_error"] == "Teste cancelado"

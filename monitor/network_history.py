@@ -195,10 +195,65 @@ class NetworkSessionHistory:
                 "reportlab is required to export PDF network reports"
             ) from exc
 
+        from xml.sax.saxutils import escape as _xml_escape
+
+        from i18n import t
+
+        def _clean_text(value: object) -> str:
+            text = str(value or "")
+            cleaned = "".join(
+                ch for ch in text if ord(ch) <= 0xFFFF and not (0xFE00 <= ord(ch) <= 0xFE0F)
+            )
+            return _xml_escape(cleaned)
+
+        font_regular = "Helvetica"
+        font_bold = "Helvetica-Bold"
+        try:
+            from reportlab.pdfbase import pdfmetrics
+            from reportlab.pdfbase.ttfonts import TTFont
+
+            for candidate in (
+                ("DejaVuSans", "DejaVuSans-Bold"),
+            ):
+                if candidate[0] in pdfmetrics.getRegisteredFontNames():
+                    font_regular, font_bold = candidate
+                    break
+            else:
+                ttf_regular = ""
+                ttf_bold = ""
+                try:
+                    from matplotlib import font_manager
+
+                    ttf_regular = font_manager.findfont("DejaVu Sans", fallback_to_default=False)
+                    ttf_bold = font_manager.findfont(
+                        font_manager.FontProperties(family="DejaVu Sans", weight="bold"),
+                        fallback_to_default=False,
+                    )
+                except Exception:
+                    pass
+                if ttf_regular and Path(ttf_regular).is_file():
+                    pdfmetrics.registerFont(TTFont("DejaVuSans", ttf_regular))
+                    font_regular = "DejaVuSans"
+                    if ttf_bold and Path(ttf_bold).is_file():
+                        pdfmetrics.registerFont(TTFont("DejaVuSans-Bold", ttf_bold))
+                        font_bold = "DejaVuSans-Bold"
+                    else:
+                        font_bold = "DejaVuSans"
+        except Exception:
+            font_regular = "Helvetica"
+            font_bold = "Helvetica-Bold"
+
         path.parent.mkdir(parents=True, exist_ok=True)
         styles = getSampleStyleSheet()
+        title_style = styles["Title"].clone("NetHistTitle")
+        title_style.fontName = font_bold
+        h2_style = styles["Heading2"].clone("NetHistH2")
+        h2_style.fontName = font_bold
+        body_style = styles["BodyText"].clone("NetHistBody")
+        body_style.fontName = font_regular
+
         story: list = [
-            Paragraph("Varedura — Relatório de Rede", styles["Title"]),
+            Paragraph(_clean_text(t("pdf.network_history_title")), title_style),
             Spacer(1, 5 * mm),
         ]
         for (_target_id, generation, session_id), records in self.grouped().items():
@@ -213,8 +268,8 @@ class NetworkSessionHistory:
                 heading += f" — sessão {session_id[:8]}"
             story.extend(
                 [
-                    Paragraph(heading, styles["Heading2"]),
-                    Paragraph(f"Destino: {host}", styles["BodyText"]),
+                    Paragraph(_clean_text(heading), h2_style),
+                    Paragraph(_clean_text(f"Destino: {host}"), body_style),
                     Table(
                         [
                             ["Amostras", "Mínimo", "Média", "Máximo", "Sem resposta"],
@@ -228,6 +283,8 @@ class NetworkSessionHistory:
                         ],
                         style=TableStyle(
                             [
+                                ("FONTNAME", (0, 0), (-1, 0), font_bold),
+                                ("FONTNAME", (0, 1), (-1, -1), font_regular),
                                 (
                                     "BACKGROUND",
                                     (0, 0),

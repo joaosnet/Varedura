@@ -234,3 +234,126 @@ def test_netip_client_workflow():
         assert client._connected is False
     finally:
         server.stop()
+
+
+def test_netip_multipacket_reassembly_garbage_resync_and_eof_close():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def handler():
+        conn, _ = srv.accept()
+        buf = bytearray()
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            buf.extend(data)
+            pkt, consumed = NetIPPacket.from_bytes(bytes(buf))
+            if not pkt:
+                continue
+            del buf[:consumed]
+            if pkt.msg_id == NetIPMsgId.LOGIN_REQ:
+                login_resp = NetIPPacket(
+                    session_id=1,
+                    sequence_number=pkt.sequence_number,
+                    msg_id=NetIPMsgId.LOGIN_RESP,
+                    payload=b'{"Ret": 100, "SessionID": "0x00000001"}\x00',
+                )
+                conn.sendall(login_resp.to_bytes())
+            elif pkt.msg_id == NetIPMsgId.SNAP_REQ:
+                # Send garbage prefix + stale packet + 2-part JPEG with EXIF EOI thumbnail inside!
+                stale = NetIPPacket(
+                    session_id=1,
+                    sequence_number=99999,
+                    msg_id=NetIPMsgId.SNAP_RESP,
+                    payload=b"stale",
+                )
+                jpeg_full = b"HDR\xff\xd8EXIF\xff\xd9BODYDATA\xff\xd9TAIL"
+                mid = len(jpeg_full) // 2
+                p1 = NetIPPacket(
+                    session_id=1,
+                    sequence_number=pkt.sequence_number,
+                    total_packet=2,
+                    cur_packet=0,
+                    msg_id=NetIPMsgId.SNAP_RESP,
+                    payload=jpeg_full[:mid],
+                )
+                p2 = NetIPPacket(
+                    session_id=1,
+                    sequence_number=pkt.sequence_number,
+                    total_packet=2,
+                    cur_packet=1,
+                    msg_id=NetIPMsgId.SNAP_RESP,
+                    payload=jpeg_full[mid:],
+                )
+                conn.sendall(b"NOISE" + stale.to_bytes() + p1.to_bytes() + p2.to_bytes())
+                break
+        conn.close()
+
+    t = threading.Thread(target=handler, daemon=True)
+    t.start()
+    try:
+        client = XiongmaiNetIPClient("127.0.0.1", port, timeout=2.0)
+        assert client.connect() is True
+        snap = client.capture_snapshot()
+        assert snap == b"\xff\xd8EXIF\xff\xd9BODYDATA\xff\xd9"
+        # Next request hits EOF -> closes cleanly instead of staying wedged
+        assert client.get_system_info() == {}
+        assert client._connected is False
+        assert client._sock is None
+    finally:
+        srv.close()
+
+
+def test_netip_ptz_timer_cancelled_on_close_never_reconnects(monkeypatch):
+    server = MockNetIPServer()
+    try:
+        client = XiongmaiNetIPClient(server.host, server.port, timeout=2.0)
+        assert client.connect() is True
+        assert client.ptz_control(PTZCommand.UP, stop_after_delay=0.3) is True
+        assert client._ptz_stop_timer is not None
+
+        connect_calls = []
+        orig_connect = client.connect
+        client.connect = lambda: (connect_calls.append(True), orig_connect())[1]
+
+        client.close()
+        assert client._ptz_stop_timer is None
+        import time
+
+        time.sleep(0.4)
+        assert connect_calls == []
+    finally:
+        server.stop()
+
+
+def test_sofia_p2p_validates_peer_endpoint(monkeypatch):
+    from rtsp.xiongmai import SofiaP2PClient
+
+    responses = [
+        json.dumps({"Ret": 100, "PeerIP": "", "PeerPort": 34567}).encode(),
+        json.dumps({"Ret": 100, "PeerIP": "1.2.3.4", "PeerPort": 70000}).encode(),
+        json.dumps({"Ret": 100, "PeerIP": "1.2.3.4", "PeerPort": True}).encode(),
+    ]
+
+    class FakeSock:
+        def settimeout(self, t):
+            pass
+
+        def sendto(self, data, addr):
+            pass
+
+        def recvfrom(self, n):
+            return (responses.pop(0), ("127.0.0.1", 8000))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("rtsp.xiongmai.socket.socket", lambda *a, **k: FakeSock())
+    monkeypatch.setattr("rtsp.xiongmai.socket.gethostbyname", lambda h: "127.0.0.1")
+
+    p2p = SofiaP2PClient("cloud123")
+    assert p2p.resolve_and_punch() is False
+    assert p2p.peer_endpoint is None

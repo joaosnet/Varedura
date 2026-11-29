@@ -65,7 +65,7 @@ O que foi contratado deixa de ser fixo no código: vem de **perfis de plano** em
 | Módulo | Papel |
 |---|---|
 | `monitor/plan_profiles.py` | Dados puros: `PlanProfile` (fixo/móvel, velocidade de referência, franquia, ciclo, rede associada), `select_profile()`, `evaluate_speed()`, `quota_status()`, `apply_profile()` (único ponto que escreve em `speed_config` e `stalker.contract_info`) |
-| `monitor/netinfo.py::detect_active_network()` | Tipo de rede (Wi-Fi, dados móveis, cabo), SSID e gateway. Android: `ip route get` + `termux-wifi-connectioninfo`; Windows: `netsh wlan show interfaces` |
+| `monitor/netinfo.py::detect_active_network()` | Tipo de rede (Wi-Fi, dados móveis, cabo), SSID, gateway e velocidade do link. Android: `ip route get` + `termux-wifi-connectioninfo`; Windows: `netsh wlan show interfaces` + adaptador da rota padrão (`Get-NetRoute`/`Get-NetAdapter`), que decide entre cabo e Wi-Fi quando o SSID vem oculto ou os dois estão ligados |
 | `monitor/data_usage.py` | `DataUsageTracker` (consumo por ciclo em `~/.varedura_usage.json`) e histórico de velocidade em `~/.varedura_speed_history.jsonl` |
 | `cli/textual_plans.py` | `PlansMixin`: formulário, plano ativo, linha de status na aba Rede e no Painel |
 
@@ -74,6 +74,34 @@ O que foi contratado deixa de ser fixo no código: vem de **perfis de plano** em
 **Franquia**: o Android só expõe contadores desde o boot (`rmnet*`/`ccmni*` em `/proc/net/dev`). O rastreador soma deltas e reinicia a base quando o contador regride. O tráfego entre a última leitura e um reboot não é contado — o campo "Já consumido (GB)" serve para acertar com o extrato da operadora. Fora do Android não há medição de franquia.
 
 **Laudo PDF** (botão "Exportar PDF" da aba Rede → `export_combined_report()`): documento **do consumidor**, não da ANATEL. Usa as medições de velocidade do plano ativo no ciclo vigente (ou últimos 30 dias). Os limiares de 80 % (média) e 40 % (instantânea) vêm dos antigos indicadores SCM4/SCM5 da Res. 574/2011, **revogados pelo RQUAL (Res. 717/2019)**: aparecem como "referência", e os vereditos são "dentro/abaixo da referência". Plano sem velocidade informada sai como "velocidade medida (sem referência)". Plano móvel com franquia ganha a seção "Franquia de dados".
+
+### 4.1 Conformidade contratual (aba Rede → Contrato)
+
+Arquitetura **hexagonal + view-model**: a regra não conhece a interface, para a TUI poder ser trocada por outro front-end.
+
+| Camada | Módulo | Papel |
+|---|---|---|
+| Núcleo | `monitor/contract_compliance.py` | `evaluate_contract()` devolve as verificações (`ClauseCheck`) do plano; `PRESETS` guarda as réguas; `fidelity_status()`; `counts_for_verdict()` |
+| Evidência | `monitor/outage_log.py` | Amostras de latência/jitter/perda (`~/.varedura_quality.jsonl`) e quedas (`~/.varedura_outages.json`, escopo `isp` ou `local`) |
+| Evidência | `monitor/tickets.py` | Chamados na operadora (`~/.varedura_tickets.json`) e link `wa.me` |
+| View-model | `monitor/contract_view.py` | `build_report()` carrega as evidências; `build_contract_panel()` devolve `ContractPanelState` (só texto e situação lógica); `report_sections()` alimenta o laudo; `complaint_text()` monta o resumo para a operadora |
+| Adaptador | `cli/textual_contract.py` | `ContractMixin`: desenha o estado, repassa pings ao núcleo e encaminha os botões |
+
+`tests/test_core_boundaries.py` falha se o núcleo importar `textual`, `rich` ou `cli`.
+
+**Genérico por plano**: nenhuma operadora, país ou norma está na lógica. O plano declara o que promete (velocidade, franquia, fidelidade, preço, WhatsApp, regra de cabo) e só aparecem as linhas correspondentes; campo vazio = linha ausente. Plano móvel mostra franquia e validade; plano fixo mostra velocidade, latência, jitter, perda e disponibilidade.
+
+**Régua** (`reference_preset` do plano): `br_anatel` (80 % média, 40 % por teste, latência 80 ms, jitter 50 ms, perda 2 %, disponibilidade 99 %, em 95 % das amostras das 10h às 22h, mais um conjunto de 10 testes em horários diferentes), `custom` e `measure_only` (sem veredito). Os campos `ref_*` do plano sobrepõem qualquer preset. Para outro país, acrescente uma entrada em `PRESETS` e as chaves `contract.preset_<id>` / `contract.preset_note_<id>` no i18n. Os valores brasileiros são os antigos SCM4–SCM9 (Res. 574/2011), **revogados**: o laudo os chama de referência, não de norma vigente.
+
+**Regra de cabo** (`wired_only`, ligada por padrão em plano fixo): só medições com `net == "ethernet"` entram no veredito; Wi-Fi e meio desconhecido aparecem à parte. O programa não distingue cabo direto no equipamento da operadora de cabo em roteador próprio. Medições gravadas antes da correção da detecção no Windows podem estar marcadas como cabo sem ser.
+
+**Uso em outros computadores e países**: plano novo nasce com a régua `br_anatel` e moeda `R$` só quando o app está em português; em outro idioma nasce com `custom` e `$` (`cli/textual_plans.py::_default_preset`, chave `plans.currency_default`). Sistema num idioma sem tradução abre em inglês. Cada medição grava `mv` (versão da detecção do meio); no Windows, medição antiga sem `mv` marcada como cabo é lida como "não identificado" (`data_usage.LEGACY_WIRED_UNRELIABLE`), porque a detecção antiga confundia Wi-Fi com cabo. Todos os dados do usuário ficam em arquivos `~/.varedura_*` e nunca no repositório.
+
+**Adaptadores de rede**: `monitor/netinfo.py::list_network_adapters()` lista cada adaptador físico com o link em uso e o suportado (Windows: `Get-NetAdapter`, modos de *Speed & Duplex* e `netsh wlan show drivers`; Linux: `/sys/class/net` e `ethtool`). `contract_view.adapter_rows()` vira o bloco no topo do painel e uma seção do laudo, dizendo se cada um comporta o plano. No Wi-Fi o sistema informa o padrão (ex.: Wi-Fi 5), não um teto em Mbps.
+
+**Disponibilidade**: vale só para o tempo monitorado (intervalos de 15 min com amostra). Queda aberta sem observação há mais de 30 min é encerrada na última observação. Só quedas `isp` (gateway responde, internet não) contam.
+
+**Fontes de evidência**: a TUI com o monitor ligado (`ContractMixin._contract_observe_ping`, precisão de segundos) e o agendamento em segundo plano (`auto_speed.sample_quality`, uma rajada de pings a cada 15 min, mesmo quando o teste de velocidade não está na vez). "Testar só no horário da régua" (`auto_speed_peak_only`) restringe os testes de velocidade automáticos à janela do preset.
 
 ---
 

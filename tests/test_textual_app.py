@@ -97,6 +97,8 @@ async def test_textual_network_settings_detect_and_apply(monkeypatch):
         assert stalker.config.gateway_ip == "10.1.2.3"
 
         app.query_one("#main-tabs", TabbedContent).active = "settings"
+        # O formulário de planos é grande: espera a aba terminar de montar.
+        await wait_until(lambda: "settings" in app._hydrated_tabs, pilot)
         await pilot.pause()
         assert app.query_one("#net-gateway", Input).value == "10.1.2.3"
 
@@ -528,7 +530,7 @@ async def test_diagnosis_renders_repair_actions_inside_responsive_grid(monkeypat
         await wait_until(lambda: "network" in app._hydrated_tabs, pilot)
         await pilot.pause()
 
-        app._show_repair_actions(object())
+        await app._show_repair_actions(object())
 
         assert isinstance(app.query_one("#repair-actions"), Grid)
 
@@ -813,8 +815,7 @@ async def test_network_export_without_pdf_and_share_button(monkeypatch, tmp_path
         assert app._last_export_path == csv_path
 
         await pilot.click("#network-share")
-        await pilot.pause()
-        assert shared == [str(csv_path)]
+        await wait_until(lambda: shared == [str(csv_path)], pilot)
 
 
 @pytest.mark.asyncio
@@ -853,3 +854,320 @@ async def test_settings_creates_mobile_plan_and_shows_quota(monkeypatch):
         app.query_one("#plan-cycle-days", Input).value = "0"
         assert app._save_network_settings() is False
         assert isinstance(app.query_one("#plan-binding", Label), Label)
+
+
+@pytest.mark.asyncio
+async def test_contract_form_and_panel_follow_the_active_plan(monkeypatch):
+    import datetime
+
+    from monitor import data_usage, outage_log, tickets
+    from monitor.plan_profiles import (
+        ActiveNetwork,
+        NetworkKind,
+        SpeedSample,
+        profiles_from_prefs,
+    )
+    from textual.widgets import Button, Input, Label, Static, Switch
+
+    opened: list[str] = []
+    from varedura import termux_env
+
+    monkeypatch.setattr(
+        termux_env, "open_file_or_url", lambda target: opened.append(target) or True
+    )
+
+    app = VareduraTextualApp()
+    app._start_network = lambda: None
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-tabs", TabbedContent).active = "settings"
+        await wait_until(lambda: "settings" in app._hydrated_tabs, pilot)
+        await pilot.pause()
+
+        for selector, value in {
+            "#plan-name": "Fibra 500",
+            "#net-down": "500",
+            "#net-up": "250",
+            "#plan-whatsapp": "+55 11 99999-0000",
+            "#plan-contract-date": "2026-06-05",
+            "#plan-fidelity-months": "12",
+            "#plan-fidelity-benefit": "1199.18",
+            "#plan-promo-price": "99.90",
+        }.items():
+            app.query_one(selector, Input).value = value
+        assert app.query_one("#plan-wired-only", Switch).value is True
+        assert app._save_network_settings() is True
+        await pilot.pause()
+
+        (profile,) = profiles_from_prefs(ui_shared.load_network_config()["plan_profiles"])
+        assert profile.whatsapp == "5511999990000" and profile.wired_only
+        assert (profile.fidelity_months, profile.fidelity_benefit) == (12, 1199.18)
+
+        app.query_one("#plan-contract-date", Input).value = "05/06/2026"
+        assert app._save_network_settings() is False  # data inválida não é gravada
+        app.query_one("#plan-contract-date", Input).value = "2026-06-05"
+
+        now = datetime.datetime.now()
+        for hours, down, net in ((2, 120.0, "ethernet"), (1, 480.0, "wifi")):
+            data_usage.record_speed_sample(
+                SpeedSample(
+                    now - datetime.timedelta(hours=hours), down, 240.0, 12,
+                    "Speedtest.net", "srv", profile.id, net,
+                )
+            )
+        app._on_active_network(ActiveNetwork(NetworkKind.ETHERNET, "", "192.168.0.1"))
+        assert app._active_profile == profile
+
+        app.query_one("#main-tabs", TabbedContent).active = "network"
+        await wait_until(lambda: "network" in app._hydrated_tabs, pilot)
+        await wait_until(lambda: app._contract_evidence is not None, pilot)
+        await pilot.pause()
+
+        overall = app.query_one("#contract-overall", Label)
+        assert overall.has_class("st-below")  # 120 de 500 Mbps por cabo
+        rows = str(app.query_one("#contract-rows", Static).render())
+        assert "Download" in rows and "Lock-in" in rows
+        report = app._contract_evidence.report
+        assert report.check("download").values["samples"] == 1  # o Wi-Fi não conta
+        assert report.check("other_media").values["samples"] == 1
+        # A tabela de velocidade mostra o meio de cada medição.
+        speed_table = app.query_one("#network-speed-table", DataTable)
+        app._render_speed_table({})
+        assert len(speed_table.columns) == 6
+
+        # Fora do ar: cinco falhas abrem a queda; a resposta seguinte fecha.
+        for _ in range(5):
+            app._contract_observe_ping(None, True, "Cloudflare")
+        assert outage_log.load_outages()[0].end is None
+        app._contract_observe_ping(20.0, True, "Cloudflare")
+        assert outage_log.load_outages()[0].end is not None
+
+        # WhatsApp: abre a conversa com o resumo e oferece registrar o chamado.
+        assert not app.query_one("#contract-whatsapp", Button).disabled
+        app._contract_open_whatsapp()
+        await wait_until(lambda: bool(opened), pilot)
+        assert opened and opened[0].startswith("https://wa.me/5511999990000?text=")
+        await wait_until(lambda: app.screen.__class__.__name__ == "TicketScreen", pilot)
+        app.screen.query_one("#ticket-protocol", Input).value = "2026-0001"
+        app.screen.query_one("#ticket-save", Button).press()
+        await wait_until(lambda: len(tickets.load_tickets()) == 1, pilot)
+        (ticket,) = tickets.load_tickets(profile_id=profile.id)
+        assert (ticket.channel, ticket.protocol) == ("whatsapp", "2026-0001")
+        await wait_until(lambda: app._contract_ticket_ids == [ticket.id], pilot)
+
+        app._contract_ticket_action("resolve")
+        assert tickets.load_tickets()[0].status == tickets.STATUS_RESOLVED
+
+
+def test_ui_shared_atomic_prefs_corrupt_guard_and_anatel_zero(monkeypatch, tmp_path):
+    import json
+    from monitor.speed_tester import speed_config
+
+    prefs = ui_shared.PREFS_FILE
+    prefs.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        ui_shared.update_prefs(lambda d: d.__setitem__("x", 1))
+    assert prefs.read_text(encoding="utf-8") == "{broken json"
+
+    prefs.unlink()
+    ui_shared.save_consumer_info("Maria Silva", "123.456.789-00")
+    assert ui_shared.load_consumer_info() == {
+        "name": "Maria Silva",
+        "document": "123.456.789-00",
+    }
+    ui_shared.save_export_dir_pref(str(tmp_path / "custom_out"))
+    assert ui_shared.load_export_dir_pref() == str(tmp_path / "custom_out")
+
+    old_pct = speed_config.percentual_minimo
+    try:
+        speed_config.percentual_minimo = 0.0
+        assert ui_shared.anatel_minimums() == (0.0, 0.0)
+        assert VareduraTextualApp._speed_compliance(
+            {
+                "results_by_provider": {
+                    "cf": type("R", (), {"download_mbps": 120.0, "upload_mbps": 0.0})()
+                }
+            }
+        ) == (None, 120.0)
+        speed_config.percentual_minimo = 80.0
+        old_down, old_up = (
+            speed_config.velocidade_contratada_down,
+            speed_config.velocidade_contratada_up,
+        )
+        speed_config.velocidade_contratada_down = 100.0
+        speed_config.velocidade_contratada_up = 50.0
+        try:
+            # up == 0 must be ignored rather than failing upload compliance
+            assert VareduraTextualApp._speed_compliance(
+                {
+                    "results_by_provider": {
+                        "cf": type("R", (), {"download_mbps": 90.0, "upload_mbps": 0.0})()
+                    }
+                }
+            ) == (True, 90.0)
+        finally:
+            speed_config.velocidade_contratada_down = old_down
+            speed_config.velocidade_contratada_up = old_up
+    finally:
+        speed_config.percentual_minimo = old_pct
+
+
+@pytest.mark.asyncio
+async def test_settings_consumer_fields_range_validation_and_language_guard(monkeypatch):
+    from monitor.plan_profiles import profiles_from_prefs
+    from textual.widgets import Input, Select
+
+    app = VareduraTextualApp()
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-tabs", TabbedContent).active = "settings"
+        await wait_until(lambda: "settings" in app._hydrated_tabs, pilot)
+        await pilot.pause()
+
+        app.query_one("#consumer-name", Input).value = "João Souza"
+        app.query_one("#consumer-document", Input).value = "111.222.333-44"
+        app.query_one("#plan-name", Input).value = "Fibra Casa"
+        app.query_one("#plan-contract-number", Input).value = "CTR-9988"
+        app.query_one("#plan-installation-address", Input).value = "Rua A, 100"
+        app.query_one("#plan-due-day", Input).value = "35"
+        app.query_one("#language-select", Select).value = "pt"
+
+        # Invalid plan field must abort _save_settings BEFORE changing language
+        app._save_settings()
+        assert get_language() == "en"
+
+        # Invalid fidelity_months and ref percentage also fail validation
+        app.query_one("#plan-due-day", Input).value = "10"
+        app.query_one("#plan-fidelity-months", Input).value = "150"
+        assert app._save_network_settings() is False
+        app.query_one("#plan-fidelity-months", Input).value = "12"
+        app.query_one("#plan-ref-avg", Input).value = "120"
+        assert app._save_network_settings() is False
+        app.query_one("#plan-ref-avg", Input).value = "80"
+
+        app._save_settings()
+        assert get_language() == "pt"
+        assert ui_shared.load_consumer_info() == {
+            "name": "João Souza",
+            "document": "111.222.333-44",
+        }
+        (profile,) = profiles_from_prefs(
+            ui_shared.load_network_config()["plan_profiles"]
+        )
+        assert profile.contract_number == "CTR-9988"
+        assert profile.installation_address == "Rua A, 100"
+
+
+@pytest.mark.asyncio
+async def test_rescan_shortcut_before_hydration_and_repair_actions_no_dup(monkeypatch):
+    import types
+
+    import monitor.network_repairs as repairs
+
+    _patch_network(monkeypatch)
+    fake_action = types.SimpleNamespace(
+        title="Flush DNS", eligible=True, blocked_reason=""
+    )
+    monkeypatch.setattr(repairs, "list_repair_actions", lambda report, **kw: (fake_action,))
+    monkeypatch.setattr(repairs, "list_repair_guidance", lambda report: ())
+
+    app = VareduraTextualApp()
+    async with app.run_test(size=(120, 45)) as pilot:
+        await pilot.pause()
+        # Trigger 'r' while still on dashboard before network tab hydration
+        await pilot.press("r")
+        await wait_until(lambda: "network" in app._hydrated_tabs, pilot)
+        await wait_until(lambda: app.network_running, pilot)
+
+        # Calling _show_repair_actions twice must not raise DuplicateIds
+        await app._show_repair_actions(object())
+        await app._show_repair_actions(object())
+        assert len(app.query("#repair-action-0")) == 1
+
+
+@pytest.mark.asyncio
+async def test_desktop_export_dialog_persisted_evidence_and_auto_open(monkeypatch, tmp_path):
+    import datetime
+    from pathlib import Path
+    import monitor.stalker as stalker_mod
+    from monitor import data_usage
+    from monitor.plan_profiles import SpeedSample
+    from textual.widgets import Input
+
+    _patch_network(monkeypatch)
+    out_dir = tmp_path / "laudos"
+    pdf_file = out_dir / "relatorio_formal_test.pdf"
+
+    data_usage.record_speed_sample(
+        SpeedSample(datetime.datetime.now(), 200.0, 100.0, 10.0, "cf", "srv", "", "ethernet")
+    )
+
+    captured: dict = {}
+    opened: list[str] = []
+
+    def fake_set_ctx(**kwargs):
+        captured["ctx"] = kwargs
+
+    def fake_export(full_history=False, output_dir=None):
+        captured["output_dir"] = output_dir
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        pdf_file.write_bytes(b"%PDF-1.4\n")
+        return "ok"
+
+    monkeypatch.setattr(stalker_mod, "set_report_context", fake_set_ctx)
+    monkeypatch.setattr(stalker_mod, "export_combined_report", fake_export)
+    monkeypatch.setattr(stalker_mod, "is_export_running", lambda: True)
+    monkeypatch.setattr(stalker_mod, "get_export_status", lambda: "PDF ok")
+    monkeypatch.setattr(stalker_mod, "get_last_export_path", lambda: str(pdf_file))
+    monkeypatch.setattr(
+        "varedura.termux_env.open_file_or_url",
+        lambda path: opened.append(path) or True,
+    )
+
+    ui_shared.save_consumer_info("Ana Lima", "999.888.777-66")
+
+    app = VareduraTextualApp()
+    app._start_network = lambda: None
+    async with app.run_test(size=(120, 45)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-tabs", TabbedContent).active = "network"
+        await wait_until(lambda: "network" in app._hydrated_tabs, pilot)
+
+        app._export_network_report()
+        await wait_until(
+            lambda: app.screen.__class__.__name__ == "ExportDestinationScreen", pilot
+        )
+        app.screen.query_one("#export-dir-input", Input).value = str(out_dir)
+        await pilot.click("#export-confirm")
+        await wait_until(lambda: "output_dir" in captured, pilot)
+
+        assert captured["output_dir"] == out_dir
+        assert captured["ctx"]["has_data"] is True
+        assert captured["ctx"]["consumer_name"] == "Ana Lima"
+        assert captured["ctx"]["consumer_document"] == "999.888.777-66"
+        assert ui_shared.load_export_dir_pref() == str(out_dir)
+        await wait_until(lambda: opened == [str(pdf_file)], pilot)
+
+
+def test_startup_merge_and_pause_resume_generation_guard():
+    app = VareduraTextualApp()
+    app._network_config["gateway_ip"] = "10.0.0.1"
+    app._finish_network_initialization("192.168.1.1", None)
+    assert app._network_config["gateway_ip"] == "10.0.0.1"
+
+    app.network_running = True
+    app._network_run_generation = 2
+    app._on_network_worker_exit(1)
+    assert app.network_running is True
+    app._on_network_worker_exit(2)
+    assert app.network_running is False
+
+
+def test_new_plan_defaults_follow_the_app_language():
+    from cli.textual_plans import _default_preset
+    from i18n import t
+
+    i18n_init("pt")
+    assert (_default_preset(), t("plans.currency_default")) == ("br_anatel", "R$")
+    i18n_init("en")
+    assert (_default_preset(), t("plans.currency_default")) == ("custom", "$")

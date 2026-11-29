@@ -119,13 +119,120 @@ def test_report_uses_active_profile_and_consumer_wording(kind, monkeypatch, tmp_
     compact = text.replace(" ", "")
     assert "WLANSISTEMAS" not in compact
     assert "AGÊNCIANACIONAL" not in compact
+    assert "varedura" not in text.lower()
     assert "LAUDOELABORADOPELOCONSUMIDOR" in compact
     assert profile.operadora.replace(" ", "") in compact
     assert "Cloudflare" in text
     if kind == "mobile":
-        assert "FRANQUIADEDADOS" in compact
-        assert "SEMREFERÊNCIA" in compact  # pré-pago sem velocidade anunciada
+        assert "FRANQUIAECONSUMODEDADOS" in compact
+        assert "PLANOSEMVELOCIDADEDEREFERÊNCIA" in compact  # pré-pago sem velocidade anunciada
     else:
         # 120 Mbps de 600 contratados: abaixo da referência de 80%.
-        assert "ABAIXODAREFERÊNCIA" in compact
-        assert "FRANQUIADEDADOS" not in compact
+        assert "ABAIXODOSPARÂMETROSDEREFERÊNCIA" in compact
+        assert "FRANQUIAECONSUMODEDADOS" not in compact
+
+
+def test_report_judges_only_wired_tests_and_adds_contract_pages(monkeypatch, tmp_path):
+    pytest.importorskip("matplotlib")
+    import monitor.stalker as stalker
+    from monitor import outage_log, tickets
+    from monitor.speed_tester import get_speed_tester
+
+    monkeypatch.chdir(tmp_path)
+    profile = PlanProfile.from_dict(
+        {
+            "id": "fibra",
+            "name": "Fibra 500",
+            "operadora": "Provedor Teste",
+            "down_mbps": 500,
+            "up_mbps": 250,
+            "contract_date": "2026-06-05",
+            "fidelity_months": 12,
+            "fidelity_benefit": 1199.18,
+        }
+    )
+    assert profile.wired_only
+    now = datetime.datetime.now()
+    # Só há medição por Wi-Fi, e ruim: não pode virar veredito contra a operadora.
+    record_speed_sample(
+        SpeedSample(now - datetime.timedelta(hours=1), 90, 40, 12, "Fast.com", "", "fibra", "wifi")
+    )
+    start = now - datetime.timedelta(hours=3)
+    outage_log.OutageTracker().observe(
+        start, external_ok=False, gateway_ok=True, profile_id="fibra", open_after=1
+    )
+    outage_log.OutageTracker().observe(start + datetime.timedelta(minutes=20), external_ok=True)
+    tickets.add_ticket(channel="whatsapp", reason="sem internet", profile_id="fibra")
+
+    monkeypatch.setattr(stalker, "full_ping_history", [(now, 5.0, 30.0)] * 5)
+    stats = get_speed_tester().stats
+    for name in ("timestamps", "history_down", "history_up", "history_providers"):
+        getattr(stats, name).clear()
+    monkeypatch.setattr(stats, "test_count", 0)
+    stalker.set_contract(profile)
+    stalker.set_report_context()
+    try:
+        stalker._generate_combined_pdf_worker()
+    finally:
+        stalker.set_contract(None)
+        stalker.set_report_context()
+
+    (pdf,) = glob.glob(os.path.join("exports", "relatorio_formal_*.pdf"))
+    compact = _pdf_text(pdf).replace(" ", "").replace("\n", "")
+    assert "SEMMEDIÇÕESVÁLIDASPARAVEREDITO" in compact
+    assert "ABAIXODOSPARÂMETROSDEREFERÊNCIA" not in compact
+    assert "CONFORMIDADECONTRATUAL" in compact
+    assert "QUEDASNOPERÍODO" in compact
+    assert "CHAMADOSNAOPERADORA" in compact
+    assert "WhatsApp" in compact and "seminternet" in compact
+
+    (csv_path,) = glob.glob(os.path.join("exports", "speed_history_*.csv"))
+    with open(csv_path, encoding="utf-8") as handle:
+        header, row = handle.read().splitlines()[:2]
+    assert header.endswith(",meio") and row.endswith(",wifi")
+
+
+def test_export_accepts_persisted_speed_history_without_live_pings(monkeypatch, tmp_path):
+    import monitor.stalker as stalker
+    from monitor.speed_tester import get_speed_tester
+
+    monkeypatch.chdir(tmp_path)
+    profile = PlanProfile(id="home", name="Fibra", operadora="Provedor Teste", down_mbps=500)
+    now = datetime.datetime.now()
+    record_speed_sample(SpeedSample(now, 450, 200, 10, "Cloudflare", "srv", "home", "ethernet"))
+
+    monkeypatch.setattr(stalker, "full_ping_history", [])
+    monkeypatch.setattr(stalker.local_stats, "history", [])
+    stats = get_speed_tester().stats
+    for name in ("timestamps", "history_down", "history_up", "history_providers"):
+        getattr(stats, name).clear()
+    monkeypatch.setattr(stats, "test_count", 0)
+    stalker.set_contract(profile)
+    stalker.set_report_context()
+    try:
+        msg = stalker.export_combined_report(output_dir=tmp_path / "out")
+        assert "Nenhum dado" not in msg and "No data" not in msg
+        assert stalker.wait_for_export(timeout=15.0)
+        assert stalker.get_last_export_path() is not None
+    finally:
+        stalker.set_contract(None)
+        stalker.set_report_context()
+
+
+def test_legacy_wired_label_is_not_trusted_on_windows(monkeypatch, tmp_path):
+    path = tmp_path / "speed.jsonl"
+    # Medição antiga (sem a marca "mv"): no Windows a detecção chamava Wi-Fi de cabo.
+    path.write_text(
+        '{"ts": "2026-11-20T10:00:00", "down": 90, "up": 30, "net": "ethernet"}\n'
+        '{"ts": "2026-11-20T11:00:00", "down": 80, "up": 20, "net": "wifi"}\n',
+        encoding="utf-8",
+    )
+    record_speed_sample(
+        SpeedSample(datetime.datetime(2026, 11, 21, 10, 0), 480, 240, network_kind="ethernet"),
+        path,
+    )
+    monkeypatch.setattr(data_usage, "LEGACY_WIRED_UNRELIABLE", True)
+    assert [s.network_kind for s in load_speed_samples(path=path)] == ["", "wifi", "ethernet"]
+    # Fora do Windows a detecção antiga já era confiável: nada muda.
+    monkeypatch.setattr(data_usage, "LEGACY_WIRED_UNRELIABLE", False)
+    assert [s.network_kind for s in load_speed_samples(path=path)][0] == "ethernet"

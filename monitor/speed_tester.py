@@ -186,10 +186,18 @@ class ContinuousSpeedTester:
             except OSError:
                 pass
 
-    def _run_provider_process(self, provider_id: str) -> Optional[SpeedTestResult]:
+    def _run_provider_process(
+        self, provider_id: str, *, deadline: float | None = None
+    ) -> Optional[SpeedTestResult]:
         if self._cancel_event.is_set():
             with self._lock:
                 self.stats.last_error = "Teste cancelado"
+            return None
+        if deadline is None:
+            deadline = time.monotonic() + max(1.0, self.config.total_timeout_seconds)
+        elif time.monotonic() >= deadline:
+            with self._lock:
+                self.stats.last_error = "Tempo limite total excedido"
             return None
         command = [
             sys.executable,
@@ -221,7 +229,6 @@ class ContinuousSpeedTester:
             return None
         with self._process_lock:
             self._active_process = process
-        deadline = time.monotonic() + max(1.0, self.config.total_timeout_seconds)
         stdout = ""
         stderr = ""
         try:
@@ -288,6 +295,15 @@ class ContinuousSpeedTester:
                 self.stats.last_error = f"Resultado inválido: {exc}"[:120]
             return None
 
+    _FALLBACK_PRIORITY = {
+        "cloudflare": 0,
+        "mlab": 1,
+        "fast": 2,
+        "speedtest": 3,
+        "brasil_banda_larga": 4,
+        "simet": 5,
+    }
+
     def _run_single_test(self) -> Optional[SpeedTestResult]:
         """Executa um único teste de velocidade usando múltiplos provedores."""
         provider = self._next_provider()
@@ -295,39 +311,74 @@ class ContinuousSpeedTester:
             with self._lock:
                 self.stats.last_error = "Nenhum provedor disponível"
             return None
-        provider_id, provider_name = provider
+        first_id, first_name = provider
+        remaining = sorted(
+            (p for p in self._available_provider_ids() if p[0] != first_id),
+            key=lambda p: (self._FALLBACK_PRIORITY.get(p[0], 99), p[0]),
+        )
+        attempts = [(first_id, first_name), *remaining]
+        deadline = time.monotonic() + max(1.0, self.config.total_timeout_seconds)
+        failed_providers: list[str] = []
 
         try:
             with self._lock:
                 self.stats.is_testing = True
                 self.stats.last_error = None
-                self.stats.current_provider = provider_name
 
-            provider_result = self._run_provider_process(provider_id)
+            for provider_id, provider_name in attempts:
+                if self._cancel_event.is_set():
+                    with self._lock:
+                        self.stats.last_error = "Teste cancelado"
+                    return None
+                if time.monotonic() >= deadline:
+                    with self._lock:
+                        self.stats.last_error = "Tempo limite total excedido"
+                    return None
 
-            if provider_result:
-                # Converter para o formato local (compatibilidade)
-                result = SpeedTestResult(
-                    download_mbps=provider_result.download_mbps,
-                    upload_mbps=provider_result.upload_mbps,
-                    ping_ms=provider_result.ping_ms,
-                    servidor=provider_result.servidor,
-                    timestamp=provider_result.timestamp,
-                    provider_name=provider_result.provider_name,
+                with self._lock:
+                    self.stats.current_provider = provider_name
+
+                provider_result = self._run_provider_process(
+                    provider_id, deadline=deadline
                 )
 
-                with self._lock:
-                    self.stats.add(result)
-                return result
-            else:
-                with self._lock:
-                    if not self.stats.last_error:
-                        self.stats.last_error = "Todos os provedores falharam"
-                return None
+                if provider_result:
+                    result = SpeedTestResult(
+                        download_mbps=provider_result.download_mbps,
+                        upload_mbps=provider_result.upload_mbps,
+                        ping_ms=provider_result.ping_ms,
+                        servidor=provider_result.servidor,
+                        timestamp=provider_result.timestamp,
+                        provider_name=provider_result.provider_name,
+                    )
+
+                    with self._lock:
+                        self.stats.add(result)
+                    return result
+
+                if self._cancel_event.is_set():
+                    with self._lock:
+                        self.stats.last_error = "Teste cancelado"
+                    return None
+
+                failed_providers.append(provider_name)
+                if time.monotonic() >= deadline:
+                    break
+
+            with self._lock:
+                last_reason = self.stats.last_error or "falhou"
+                names = ", ".join(failed_providers)
+                if len(failed_providers) > 1:
+                    self.stats.last_error = f"Falha em {names}: {last_reason}"[:160]
+                elif failed_providers:
+                    self.stats.last_error = f"{names}: {last_reason}"[:160]
+                else:
+                    self.stats.last_error = "Todos os provedores falharam"
+            return None
 
         except Exception as e:
             with self._lock:
-                self.stats.last_error = str(e)[:50]
+                self.stats.last_error = str(e)[:120]
             return None
         finally:
             with self._lock:

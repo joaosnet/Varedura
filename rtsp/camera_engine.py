@@ -14,8 +14,9 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
+from rtsp.log import redact_sensitive
 from rtsp.video import validar_stream
 from rtsp.xiongmai import (
     DEFAULT_NETIP_PORT,
@@ -76,6 +77,33 @@ class CameraMetadata:
     extra_attributes: Dict[str, Any] = field(default_factory=dict)
 
 
+def _format_host(host: str) -> str:
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+def _build_stream_url(
+    scheme: str,
+    host: str,
+    port: Optional[int],
+    path: str,
+    query: str,
+    username: str,
+    password: str,
+) -> str:
+    userinfo = ""
+    if username or password:
+        user_enc = quote(username, safe="")
+        userinfo = f"{user_enc}:{quote(password, safe='')}@" if password else f"{user_enc}@"
+    host_part = _format_host(host)
+    port_part = f":{port}" if port else ""
+    path_part = path if path.startswith("/") else f"/{path}"
+    if not path_part:
+        path_part = "/stream0"
+    return urlunsplit((scheme, f"{userinfo}{host_part}{port_part}", path_part, query, ""))
+
+
 def parse_camera_url(url: str) -> Dict[str, Any]:
     """Parse custom camera URIs into protocol, host, port, credentials, and parameters.
 
@@ -102,8 +130,8 @@ def parse_camera_url(url: str) -> Dict[str, Any]:
     elif scheme in ("http", "https"):
         protocol = CameraProtocol.HTTP_MJPEG
 
-    username = unquote(parsed.username) if parsed.username else None
-    password = unquote(parsed.password) if parsed.password else None
+    username = unquote(parsed.username) if parsed.username is not None else None
+    password = unquote(parsed.password) if parsed.password is not None else None
     host = parsed.hostname or ""
     port = parsed.port
 
@@ -113,8 +141,13 @@ def parse_camera_url(url: str) -> Dict[str, Any]:
         port = 554
     elif protocol == CameraProtocol.ONVIF and not port:
         port = 8899
+    elif scheme == "http" and not port:
+        port = 80
+    elif scheme == "https" and not port:
+        port = 443
 
     return {
+        "scheme": scheme or "rtsp",
         "protocol": protocol,
         "host": host,
         "port": port,
@@ -122,6 +155,7 @@ def parse_camera_url(url: str) -> Dict[str, Any]:
         "password": password,
         "path": parsed.path,
         "query": parse_qs(parsed.query),
+        "raw_query": parsed.query,
         "raw_url": url,
     }
 
@@ -139,12 +173,28 @@ class UnifiedCameraSource:
     ) -> None:
         self.raw_url = url
         parsed = parse_camera_url(url)
+        self.scheme = parsed["scheme"]
         self.protocol = parsed["protocol"]
         self.host = parsed["host"]
         self.port = parsed["port"] or 554
-        self.username = username or parsed["username"] or "admin"
-        self.password = password or parsed["password"] or ""
+        if username is not None:
+            self.username = username
+        elif parsed["username"] is not None:
+            self.username = parsed["username"]
+        else:
+            self.username = (
+                "admin"
+                if self.protocol in (CameraProtocol.ICSEE_NETIP, CameraProtocol.SOFIA_P2P)
+                else ""
+            )
+        if password is not None:
+            self.password = password
+        elif parsed["password"] is not None:
+            self.password = parsed["password"]
+        else:
+            self.password = ""
         self.path = parsed["path"] or ""
+        self.raw_query = parsed["raw_query"] or ""
         self.camera_id = camera_id or f"cam_{hashlib.sha256(url.encode()).hexdigest()[:12]}"
         self.name = name or f"Camera-{self.host or self.camera_id[:8]}"
 
@@ -188,30 +238,38 @@ class UnifiedCameraSource:
 
     def validate(self) -> CameraMetadata:
         """Probe camera connectivity, capabilities, codec, and resolution."""
-        if self.protocol == CameraProtocol.ICSEE_NETIP and self._netip_client:
-            ok = self._netip_client.connect()
+        with self._lock:
+            netip_client = self._netip_client
+            p2p_client = self._p2p_client
+
+        if self.protocol == CameraProtocol.ICSEE_NETIP and netip_client:
+            ok = netip_client.connect()
+            info = netip_client.get_system_info() if ok else {}
+            if ok:
+                netip_client.enable_onvif_rtsp(rtsp_port=554)
             with self._lock:
                 if ok:
-                    info = self._netip_client.get_system_info()
                     self._metadata.is_online = True
                     self._metadata.last_seen = time.time()
                     self._metadata.extra_attributes["system_info"] = info
-                    self._netip_client.enable_onvif_rtsp(rtsp_port=554)
-                    rtsp_auth = f"{self.username}:{self.password}@" if self.password or self.username else ""
-                    self._metadata.resolved_stream_url = f"rtsp://{rtsp_auth}{self.host}:554/stream0"
+                    self._metadata.resolved_stream_url = _build_stream_url(
+                        "rtsp", self.host, 554, "/stream0", "", self.username, self.password
+                    )
                 else:
                     self._metadata.is_online = False
                     self._metadata.last_error = "NetIP authentication or connection failed"
 
-        elif self.protocol == CameraProtocol.SOFIA_P2P and self._p2p_client:
-            ok = self._p2p_client.resolve_and_punch()
+        elif self.protocol == CameraProtocol.SOFIA_P2P and p2p_client:
+            ok = p2p_client.resolve_and_punch()
             with self._lock:
                 self._metadata.is_online = ok
-                if ok and self._p2p_client.peer_endpoint:
-                    peer_ip, peer_port = self._p2p_client.peer_endpoint
+                if ok and p2p_client.peer_endpoint:
+                    peer_ip, peer_port = p2p_client.peer_endpoint
                     self._metadata.ip = peer_ip
                     self._metadata.port = peer_port
-                    self._metadata.resolved_stream_url = f"rtsp://{self.username}:{self.password}@{peer_ip}:{peer_port}/stream0"
+                    self._metadata.resolved_stream_url = _build_stream_url(
+                        "rtsp", peer_ip, peer_port, "/stream0", "", self.username, self.password
+                    )
                 else:
                     self._metadata.last_error = "P2P rendezvous punch failed"
 
@@ -233,24 +291,32 @@ class UnifiedCameraSource:
             return self._metadata
 
     def get_rtsp_url(self) -> str:
-        """Build canonical RTSP URL with credentials."""
-        if self._metadata.resolved_stream_url:
-            return self._metadata.resolved_stream_url
+        """Build canonical stream URL with encoded credentials."""
+        with self._lock:
+            if self._metadata.resolved_stream_url:
+                return self._metadata.resolved_stream_url
 
-        auth = ""
-        if self.username or self.password:
-            auth = f"{self.username}:{self.password}@"
-        port_part = f":{self.port}" if self.port and self.port != 554 else ""
+        scheme = self.scheme if self.scheme in ("rtsp", "rtsps", "http", "https") else "rtsp"
         path_part = self.path if self.path.startswith("/") else f"/{self.path}"
         if not path_part or path_part == "/":
             path_part = "/stream0"
-        return f"rtsp://{auth}{self.host}{port_part}{path_part}"
+        return _build_stream_url(
+            scheme,
+            self.host,
+            self.port,
+            path_part,
+            self.raw_query,
+            self.username,
+            self.password,
+        )
 
     def capture_snapshot(self, timeout: float = 1.5) -> Optional[bytes]:
         """Obtain a real-time JPEG snapshot from camera."""
         # 1. If NetIP is supported, query directly over NetIP socket (fastest, <100ms)
-        if self._netip_client and self.protocol == CameraProtocol.ICSEE_NETIP:
-            snap = self._netip_client.capture_snapshot(channel=0)
+        with self._lock:
+            netip_client = self._netip_client
+        if netip_client and self.protocol == CameraProtocol.ICSEE_NETIP:
+            snap = netip_client.capture_snapshot(channel=0)
             if snap:
                 return snap
 
@@ -261,9 +327,10 @@ class UnifiedCameraSource:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-nostdin",
             "-rtsp_transport",
             "tcp",
-            "-stimeout",
+            "-timeout",
             str(int(timeout * 1_000_000)),
             "-i",
             rtsp_url,
@@ -276,11 +343,18 @@ class UnifiedCameraSource:
             "pipe:1",
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + 0.5)
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout + 0.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             if proc.returncode == 0 and len(proc.stdout) > 500:
                 return proc.stdout
         except Exception as exc:
-            _log.debug("FFmpeg snapshot failed for %s: %s", self.camera_id, exc)
+            _log.debug("FFmpeg snapshot failed for %s: %s", self.camera_id, redact_sensitive(exc))
 
         return None
 
@@ -331,6 +405,9 @@ class CameraFleetManager:
                 username=username,
                 password=password,
             )
+            old = self._cameras.get(source.camera_id)
+            if old is not None and old is not source:
+                old.close()
             self._cameras[source.camera_id] = source
             return source
 

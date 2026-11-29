@@ -447,3 +447,141 @@ def test_resolver_ip_faz_pausa_entre_falhas_de_auth(monkeypatch, tmp_path):
         intervalo_auth=0.25,
     )
     assert sleeps == [0.25, 0.25]
+
+
+def test_scanner_stop_event_and_testar_rtsp_hardening(monkeypatch):
+    import threading
+    from rtsp import scanner
+
+    stop_ev = threading.Event()
+    stop_ev.set()
+    probed = []
+    monkeypatch.setattr(scanner, "testar_porta", lambda h, p, t=2.0: probed.append(h) or False)
+    assert scanner.escanear_rede("192.168.1", stop_event=stop_ev) == []
+    assert probed == []
+
+    # Invalid port ValueError & CR/LF rejection
+    r_port = scanner.testar_rtsp("rtsp://192.168.1.10:99999/stream1")
+    assert not r_port.acessivel and "Porta" in r_port.mensagem
+    r_crlf = scanner.testar_rtsp("rtsp://192.168.1.10/stream1\r\nInjected: 1")
+    assert not r_crlf.acessivel
+
+    # unquote() credentials for Basic Auth and strip userinfo from OPTIONS line
+    sent = []
+
+    class FakeSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+        def sendall(self, data):
+            sent.append(data.decode())
+
+        def recv(self, n):
+            return b"RTSP/1.0 200 OK\r\nPublic: OPTIONS, DESCRIBE\r\n\r\n"
+
+    monkeypatch.setattr(scanner.socket, "create_connection", lambda *a, **k: FakeSock())
+    res = scanner.testar_rtsp("rtsp://admin:p%40ss%3A1@192.168.1.10:554/stream1")
+    assert res.acessivel is True
+    assert "OPTIONS rtsp://192.168.1.10:554/stream1 RTSP/1.0" in sent[0]
+    import base64
+
+    expected_b64 = base64.b64encode(b"admin:p@ss:1").decode()
+    assert f"Authorization: Basic {expected_b64}" in sent[0]
+
+
+def test_credenciais_and_regioes_skip_single_invalid_entry_and_promote_unknown_path(
+    monkeypatch, tmp_path
+):
+    import json
+    import rtsp.credenciais as cred
+    import rtsp.regioes as reg
+
+    vault_file = tmp_path / "credenciais.json"
+    vault_file.write_text(
+        json.dumps({"pares": [{"usuario": "admin", "senha": "123"}, "bad", {"usuario": 99}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cred, "ARQUIVO_VAULT", vault_file)
+    pares = cred.carregar_vault()
+    assert [(p.usuario, p.senha) for p in pares] == [("admin", "123")]
+
+    reg_file = tmp_path / "regioes.json"
+    reg_file.write_text(
+        json.dumps(
+            {
+                "regioes": [
+                    {"rotulo": "Ok", "tipo": "camera", "endereco": "10.0.0.1", "porta": 554},
+                    {"rotulo": "BadPort", "tipo": "camera", "endereco": "10.0.0.2", "porta": "nope"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reg, "ARQUIVO_REGIOES", reg_file)
+    regs = reg.carregar_regioes()
+    assert len(regs) == 1 and regs[0].rotulo == "Ok"
+
+    candidatos = ["/a", "/b"]
+    cred._promover_caminho(candidatos, "/custom/h264")
+    assert candidatos[0] == "/custom/h264"
+
+
+def test_rede_colliding_24_keeps_primario_and_geo_no_permanent_error_cache(monkeypatch):
+    from rtsp import geo, rede
+
+    monkeypatch.setattr(rede, "_ip_primario", lambda: "192.168.18.10")
+    monkeypatch.setattr(rede, "_ips_hostname", lambda: ["192.168.18.10", "192.168.18.99"])
+    redes = rede.detectar_redes()
+    assert len(redes) == 1
+    assert redes[0].ip_local == "192.168.18.10"
+
+    geo._cache.clear()
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=5.0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("temporary failure")
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def read(self):
+                return b'{"status":"success","lat":-1.45,"lon":-48.49,"city":"Belem","country":"Brazil","query":"8.8.8.8"}'
+
+        return Resp()
+
+    monkeypatch.setattr(geo.urllib.request, "urlopen", fake_urlopen)
+    assert geo.geolocalizar("8.8.8.8") is None
+    result = geo.geolocalizar("8.8.8.8")
+    assert result is not None and result.cidade == "Belem"
+
+
+def test_log_redact_sensitive_covers_all_camera_schemes_and_http_auth():
+    from rtsp.log import redact_sensitive
+
+    raw = (
+        "icsee://admin:p@1.2.3.4:34567 netip://u:s@1.2.3.4 "
+        "xm://a:b@1.2.3.4 p2p://u:p@sn123 sofia://u:p@sn456 "
+        "onvif://u:p@1.2.3.4:8899 onvifs://u:p@1.2.3.4 "
+        "http://admin:secret@192.168.1.5/snap.jpg "
+        "https://user:pass@cam.local/api "
+        "http://ip-api.com/json/8.8.8.8"
+    )
+    out = redact_sensitive(raw)
+    for scheme in ("icsee", "netip", "xm", "p2p", "sofia", "onvif", "onvifs"):
+        assert f"{scheme}://<redacted>" in out
+    assert "http://<redacted>@192.168.1.5/snap.jpg" in out
+    assert "https://<redacted>@cam.local/api" in out
+    assert "secret" not in out and "pass@" not in out
+    assert "http://ip-api.com/json/8.8.8.8" in out

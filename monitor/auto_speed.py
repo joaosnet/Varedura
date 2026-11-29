@@ -35,6 +35,7 @@ BUSY_SECONDS = 600  # uma execução travada deixa de bloquear depois disso
 CRON_MARKER = "# VAREDURA-AUTO-SPEEDTEST"
 CRON_SCHEDULE = "*/15 * * * *"
 WINDOWS_TASK_NAME = "Varedura Speedtest"
+QUALITY_HOSTS = ("1.1.1.1", "8.8.8.8")
 
 
 def normalize_minutes(value: object) -> int:
@@ -91,6 +92,83 @@ def network_block_reason(network) -> str:
     return ""
 
 
+def _in_peak_window(profile, when: datetime.datetime) -> bool:
+    from monitor.contract_compliance import _in_peak, reference_for
+
+    return _in_peak(when.hour, reference_for(profile)[1])
+
+
+def sample_quality(network=None, profile=None, *, probes: int = 10) -> dict:
+    """Rajada curta de pings: grava latência/perda e atualiza o log de quedas.
+
+    Chamado pelo agendamento em segundo plano a cada 15 min, para o laudo ter
+    evidência de qualidade e de disponibilidade com a TUI fechada.  Não roda em
+    dados móveis nem sem rede identificada.
+    """
+    if network_block_reason(network):
+        return {"status": "skipped"}
+    from monitor.outage_log import (
+        QualitySample,
+        get_outage_tracker,
+        record_quality_sample,
+        summarize_pings,
+    )
+    from monitor.ping_targets import PingStatus, probe_ping
+
+    def ping(host: str) -> float | None:
+        try:
+            result = probe_ping(host, timeout_seconds=1.0)
+        except Exception:
+            return None
+        return result.latency_ms if result.status is PingStatus.SUCCESS else None
+
+    values = [ping(QUALITY_HOSTS[0]) for _ in range(max(1, probes))]
+    external_ok = any(value is not None for value in values)
+    if not external_ok:
+        # Um único destino fora do ar não é queda: confirma com o segundo.
+        fallback_values = [ping(QUALITY_HOSTS[1]) for _ in range(3)]
+        if any(value is not None for value in fallback_values):
+            external_ok = True
+            values = fallback_values
+    gateway = str(getattr(network, "gateway", "") or "")
+    gateway_ok = None
+    if not external_ok and gateway:
+        gateway_ok = any(ping(gateway) is not None for _ in range(3))
+    when = datetime.datetime.now()
+    kind = str(getattr(getattr(network, "kind", None), "value", "") or "")
+    profile_id = profile.id if profile is not None else ""
+    latency, jitter, loss = summarize_pings(values)
+    record_quality_sample(
+        QualitySample(when, latency, jitter, loss, len(values), profile_id, kind)
+    )
+    # Cada rajada já são vários pings perdidos: uma basta para abrir a queda.
+    event = get_outage_tracker().observe(
+        when,
+        external_ok=external_ok,
+        gateway_ok=gateway_ok,
+        profile_id=profile_id,
+        network_kind=kind,
+        open_after=1,
+    )
+    return {"status": "ok", "loss": round(loss, 1), "outage": event}
+
+
+def resolve_context() -> tuple[dict, object, object]:
+    """``(config, rede ativa, plano ativo)`` lidos das preferências."""
+    from cli.ui_shared import load_network_config
+    from monitor.netinfo import detect_active_network
+    from monitor.plan_profiles import profiles_from_prefs, select_profile
+
+    config = load_network_config()
+    network = detect_active_network()
+    profile, _reason = select_profile(
+        profiles_from_prefs(config.get("plan_profiles")),
+        network,
+        str(config.get("active_profile_id", "") or ""),
+    )
+    return config, network, profile
+
+
 def run_scheduled(
     *,
     force: bool = False,
@@ -98,11 +176,12 @@ def run_scheduled(
     profile=None,
     minutes: int | None = None,
     now: float | None = None,
+    peak_only: bool | None = None,
 ) -> dict:
     """Executa um teste se for a hora. Devolve ``{"status": ..., ...}``.
 
-    Status: ``disabled``, ``not_due``, ``mobile``, ``no_network``, ``busy``,
-    ``failed`` ou ``ok``.  ``force`` ignora o intervalo e o "desligado", mas
+    Status: ``disabled``, ``not_due``, ``off_peak``, ``mobile``, ``no_network``,
+    ``busy``, ``failed`` ou ``ok``.  ``force`` ignora o intervalo e o "desligado", mas
     nunca a regra de dados móveis.
     """
     from monitor.plan_profiles import profiles_from_prefs, select_profile
@@ -114,6 +193,8 @@ def run_scheduled(
         config = load_network_config()
         if minutes is None:
             minutes = normalize_minutes(config.get("auto_speed_minutes", 0))
+        if peak_only is None:
+            peak_only = bool(config.get("auto_speed_peak_only", False))
         if network is None:
             from monitor.netinfo import detect_active_network
 
@@ -130,6 +211,10 @@ def run_scheduled(
             return {"status": "disabled"}
         if not is_due(minutes, now):
             return {"status": "not_due"}
+        if peak_only and not _in_peak_window(
+            profile, datetime.datetime.fromtimestamp(now)
+        ):
+            return {"status": "off_peak"}
     blocked = network_block_reason(network)
     if blocked:
         return {"status": blocked}
@@ -163,12 +248,13 @@ def run_scheduled(
     finally:
         state = _load_state()
         state["running_since"] = 0
-        state["runs"] = int(state.get("runs", 0) or 0) + 1
-        if result is not None:
-            state["last_run"] = now
-        else:
-            # Falhou: tenta de novo em 15 min, não no intervalo cheio.
-            state["last_run"] = now - max(0, minutes - MIN_INTERVAL_MINUTES) * 60
+        if error != "busy":
+            state["runs"] = int(state.get("runs", 0) or 0) + 1
+            if result is not None:
+                state["last_run"] = now
+            else:
+                # Falhou: tenta de novo em 15 min, não no intervalo cheio.
+                state["last_run"] = now - max(0, minutes - MIN_INTERVAL_MINUTES) * 60
         _save_state(state)
 
     if result is None:
@@ -293,9 +379,10 @@ def _schtasks(*args: str) -> tuple[bool, str]:
 
 def windows_task_command() -> str:
     """Equivalente em linha de comando do interruptor da TUI (referência)."""
+    tr = _windows_task_run().replace('"', '\\"')
     return (
         f'schtasks /Create /F /SC MINUTE /MO 15 /TN "{WINDOWS_TASK_NAME}" '
-        f"/TR '{_windows_task_run()}'"
+        f'/TR "{tr}"'
     )
 
 
@@ -372,13 +459,26 @@ def main(argv: list[str] | None = None) -> int:
             if stamp
             else None,
             "cron": is_cron_enabled(),
+            "background": is_background_enabled(),
         }
         print(json.dumps(info) if args.json else " ".join(f"{k}={v}" for k, v in info.items()))
         return 0
 
-    outcome = run_scheduled(force=bool(args.once))
+    config, network, profile = resolve_context()
+    if args.scheduled:
+        try:
+            sample_quality(network, profile)
+        except Exception:
+            pass  # a evidência de qualidade nunca impede o teste de velocidade
+    outcome = run_scheduled(
+        force=bool(args.once),
+        network=network,
+        profile=profile,
+        minutes=normalize_minutes(config.get("auto_speed_minutes", 0)),
+        peak_only=bool(config.get("auto_speed_peak_only", False)),
+    )
     print(json.dumps(outcome) if args.json else " ".join(f"{k}={v}" for k, v in outcome.items()))
-    return 0 if outcome["status"] in {"ok", "not_due", "disabled"} else 1
+    return 0 if outcome["status"] in {"ok", "not_due", "disabled", "off_peak"} else 1
 
 
 if __name__ == "__main__":

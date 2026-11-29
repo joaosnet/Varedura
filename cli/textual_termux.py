@@ -146,14 +146,12 @@ class TermuxMixin:
         self._termux_git_busy: bool = False
 
     def _compose_termux(self) -> ComposeResult:
-        services = termux_env.list_termux_services()
-        svc_labels = {
-            "sshd": t("termux.svc_sshd"),
-            "claro_daemon": t("termux.svc_claro_daemon"),
-            "crond": t("termux.svc_cron"),
-            "wakelock": t("termux.svc_wakelock"),
-        }
-        cron_enabled = updater.is_cron_update_enabled()
+        svc_specs = [
+            ("sshd", t("termux.svc_sshd"), True),
+            ("claro_daemon", t("termux.svc_claro_daemon"), termux_env.has_claro_suite()),
+            ("crond", t("termux.svc_cron"), True),
+            ("wakelock", t("termux.svc_wakelock"), True),
+        ]
 
         with TabbedContent(initial="termux-hub", id="termux-subtabs"):
             with TabPane(t("termux.subtab_hub"), id="termux-hub"):
@@ -231,50 +229,30 @@ class TermuxMixin:
                 with VerticalScroll(classes="termux-scroll"):
                     with Vertical(classes="termux-card", id="termux-services-card"):
                         yield Label(t("termux.services_title"), classes="termux-title")
-                        for svc in services:
-                            if svc.id == "claro_daemon" and not svc.available:
+                        for svc_id, svc_label, available in svc_specs:
+                            if not available:
                                 continue
-                            badge_text = (
-                                t("termux.status_on")
-                                if svc.active
-                                else t("termux.status_off")
-                            )
-                            badge_cls = (
-                                "termux-svc-badge svc-on"
-                                if svc.active
-                                else "termux-svc-badge svc-off"
-                            )
                             with Horizontal(classes="termux-svc-row"):
-                                yield Label(svc_labels.get(svc.id, svc.label))
+                                yield Label(svc_label)
                                 yield Label(
-                                    badge_text,
-                                    id=f"badge-termux-{svc.id}",
-                                    classes=badge_cls,
+                                    t("termux.status_off"),
+                                    id=f"badge-termux-{svc_id}",
+                                    classes="termux-svc-badge svc-off",
                                 )
                                 yield Switch(
-                                    value=svc.active,
-                                    id=f"sw-termux-{svc.id}",
+                                    value=False,
+                                    id=f"sw-termux-{svc_id}",
                                 )
 
-                        cron_badge = (
-                            t("termux.status_on")
-                            if cron_enabled
-                            else t("termux.status_off")
-                        )
-                        cron_cls = (
-                            "termux-svc-badge svc-on"
-                            if cron_enabled
-                            else "termux-svc-badge svc-off"
-                        )
                         with Horizontal(classes="termux-svc-row"):
                             yield Label(t("termux.svc_git_cron"))
                             yield Label(
-                                cron_badge,
+                                t("termux.status_off"),
                                 id="badge-termux-git-cron",
-                                classes=cron_cls,
+                                classes="termux-svc-badge svc-off",
                             )
                             yield Switch(
-                                value=cron_enabled,
+                                value=False,
                                 id="sw-termux-git-cron",
                             )
 
@@ -315,7 +293,9 @@ class TermuxMixin:
                             )
 
     def _termux_on_mount(self) -> None:
-        self._refresh_termux_tools()
+        self.run_worker(
+            self._refresh_termux_tools(), exclusive=True, group="termux-tools"
+        )
         self._termux_on_resize(self.size.width)
         self._refresh_termux_all_async()
         if self._termux_timer is None:
@@ -341,7 +321,7 @@ class TermuxMixin:
         grid.set_class(columns == 1, "cols-1")
         grid.set_class(columns == 3, "cols-3")
 
-    def _refresh_termux_tools(self) -> None:
+    async def _refresh_termux_tools(self) -> None:
         tools = termux_env.discover_termux_tools()
         self._termux_tools = tools
         self._termux_tool_map = {}
@@ -350,7 +330,7 @@ class TermuxMixin:
             empty_lbl = self.query_one("#termux-tools-empty", Label)
         except Exception:
             return
-        grid.remove_children()
+        await grid.remove_children()
         if not tools:
             empty_lbl.remove_class("oculto-termux")
             return
@@ -365,7 +345,7 @@ class TermuxMixin:
             used_ids.add(btn_id)
             self._termux_tool_map[btn_id] = tool
             buttons.append(Button(tool.label, id=btn_id, classes="termux-tool-btn"))
-        grid.mount(*buttons)
+        await grid.mount(*buttons)
 
     @work(thread=True, exclusive=False)
     def _refresh_termux_all_async(self) -> None:
@@ -491,33 +471,31 @@ class TermuxMixin:
             pass
 
     def _apply_termux_services(self, services: list, cron_enabled: bool) -> None:
-        self._termux_syncing_switches = True
-        try:
-            for svc in services:
-                try:
-                    sw = self.query_one(f"#sw-termux-{svc.id}", Switch)
-                    sw.value = svc.active
-                    badge = self.query_one(f"#badge-termux-{svc.id}", Label)
-                    badge.update(
-                        t("termux.status_on") if svc.active else t("termux.status_off")
-                    )
-                    badge.set_class(svc.active, "svc-on")
-                    badge.set_class(not svc.active, "svc-off")
-                except Exception:
-                    pass
+        for svc in services:
             try:
-                cron_sw = self.query_one("#sw-termux-git-cron", Switch)
-                cron_sw.value = cron_enabled
-                cron_badge = self.query_one("#badge-termux-git-cron", Label)
-                cron_badge.update(
-                    t("termux.status_on") if cron_enabled else t("termux.status_off")
+                sw = self.query_one(f"#sw-termux-{svc.id}", Switch)
+                with sw.prevent(Switch.Changed):
+                    sw.value = svc.active
+                badge = self.query_one(f"#badge-termux-{svc.id}", Label)
+                badge.update(
+                    t("termux.status_on") if svc.active else t("termux.status_off")
                 )
-                cron_badge.set_class(cron_enabled, "svc-on")
-                cron_badge.set_class(not cron_enabled, "svc-off")
+                badge.set_class(svc.active, "svc-on")
+                badge.set_class(not svc.active, "svc-off")
             except Exception:
                 pass
-        finally:
-            self._termux_syncing_switches = False
+        try:
+            cron_sw = self.query_one("#sw-termux-git-cron", Switch)
+            with cron_sw.prevent(Switch.Changed):
+                cron_sw.value = cron_enabled
+            cron_badge = self.query_one("#badge-termux-git-cron", Label)
+            cron_badge.update(
+                t("termux.status_on") if cron_enabled else t("termux.status_off")
+            )
+            cron_badge.set_class(cron_enabled, "svc-on")
+            cron_badge.set_class(not cron_enabled, "svc-off")
+        except Exception:
+            pass
 
     def _apply_termux_git_status(self, status: dict) -> None:
         branch = status.get("branch") or "—"
@@ -556,16 +534,25 @@ class TermuxMixin:
 
         try:
             with ctx:
-                proc = subprocess.run(cmd)
-                if pause and suspended:
-                    try:
-                        input(t("menu.press_enter_short"))
-                    except EOFError:
-                        pass
-                return proc.returncode
+                try:
+                    proc = subprocess.run(cmd)
+                    if pause and suspended:
+                        try:
+                            input(t("menu.press_enter_short"))
+                        except (EOFError, KeyboardInterrupt):
+                            pass
+                    return proc.returncode
+                except KeyboardInterrupt:
+                    return 130
+                except OSError as exc:
+                    self.notify(str(exc), severity="error")
+                    return 1
         except SuspendNotSupported:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL)
-            return proc.returncode
+            try:
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL)
+                return proc.returncode
+            except (KeyboardInterrupt, OSError):
+                return 1
 
     def _launch_termux_tool(self, tool) -> None:
         arg_text = ""
@@ -689,7 +676,14 @@ class TermuxMixin:
         user = getattr(telemetry, "user", "") or "u0_a"
         wifi_ip = getattr(telemetry, "wifi_ip", "") or "127.0.0.1"
         cmd = f"ssh -p 8022 {user}@{wifi_ip}"
+        self._copy_ssh_worker(cmd)
+
+    @work(thread=True, exclusive=True, group="copy-ssh")
+    def _copy_ssh_worker(self, cmd: str) -> None:
         copied = termux_env.copy_to_clipboard(cmd)
+        self.call_from_thread(self._finish_copy_ssh, cmd, copied)
+
+    def _finish_copy_ssh(self, cmd: str, copied: bool) -> None:
         if not copied and hasattr(self, "copy_to_clipboard"):
             try:
                 self.copy_to_clipboard(cmd)
@@ -701,7 +695,7 @@ class TermuxMixin:
         else:
             self.notify(cmd)
 
-    @work(thread=True, exclusive=False)
+    @work(thread=True, exclusive=True, group="git-update")
     def _run_termux_git_worker(self, *, check_only: bool) -> None:
         result = updater.update_repository(check_only=check_only, force=True)
         status = updater.get_repo_status()
@@ -727,8 +721,6 @@ class TermuxMixin:
             )
 
     def _termux_handle_switch(self, switch_id: str, value: bool) -> bool:
-        if getattr(self, "_termux_syncing_switches", False):
-            return switch_id.startswith("sw-termux-")
         if switch_id == "sw-termux-git-cron":
             self._toggle_git_cron_worker(value)
             return True
@@ -740,7 +732,9 @@ class TermuxMixin:
 
     def _termux_handle_button(self, button_id: str) -> bool:
         if button_id == "termux-refresh-btn":
-            self._refresh_termux_tools()
+            self.run_worker(
+                self._refresh_termux_tools(), exclusive=True, group="termux-tools"
+            )
             self._refresh_termux_all_async()
             return True
         if button_id == "termux-kbd-page-btn":

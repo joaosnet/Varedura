@@ -42,18 +42,18 @@ class AIStreamProcessor:
         self.camera_id = camera_id
         self.detector = detector or YOLONanoDetector()
         self.max_fps = max_fps
-        self.frame_interval = 1.0 / max(1.0, max_fps)
+        self.frame_interval = 1.0 / max(1e-3, max_fps)
 
         self._rules: List[GeometricRule] = []
         self._heatmap = MotionHeatmap(grid_size=32)
-        # track_id -> [(cx, cy, timestamp), ...]
-        self._history: Dict[int, List[Tuple[float, float, float]]] = collections.defaultdict(list)
+        # track_id -> [(cx, cy, monotonic_timestamp), ...]
+        self._history: Dict[int, List[Tuple[float, float, float]]] = {}
         self._pre_buffer: collections.deque[VideoFrame] = collections.deque(maxlen=pre_buffer_frames)
         self._recent_events: collections.deque[SpatialEvent] = collections.deque(maxlen=100)
         self._active_detections: List[Detection] = []
 
         self._lock = threading.RLock()
-        self._last_process_time = 0.0
+        self._last_process_time: Optional[float] = None
         self._event_listeners: List[Callable[[SpatialEvent], None]] = []
 
     def add_rule(self, rule: GeometricRule) -> None:
@@ -67,11 +67,16 @@ class AIStreamProcessor:
 
     def process_frame(self, frame_bytes: bytes) -> Tuple[List[Detection], List[SpatialEvent]]:
         """Process single video frame bytes, evaluate AI and rules."""
-        now = time.time()
-        if now - self._last_process_time < self.frame_interval:
-            return self._active_detections, []
+        mono_now = time.monotonic()
+        with self._lock:
+            if (
+                self._last_process_time is not None
+                and mono_now - self._last_process_time < self.frame_interval
+            ):
+                return list(self._active_detections), []
+            self._last_process_time = mono_now
 
-        self._last_process_time = now
+        now = time.time()
 
         # 1. Run Object Detector
         detections = self.detector.detect(frame_bytes)
@@ -87,9 +92,10 @@ class AIStreamProcessor:
                 if det.track_id is not None:
                     current_track_ids.add(det.track_id)
                     cx, cy = det.centroid
-                    self._history[det.track_id].append((cx, cy, now))
-                    if len(self._history[det.track_id]) > 30:
-                        self._history[det.track_id].pop(0)
+                    hist = self._history.setdefault(det.track_id, [])
+                    hist.append((cx, cy, mono_now))
+                    if len(hist) > 30:
+                        hist.pop(0)
 
                     # Update Heatmap
                     self._heatmap.add_point(cx, cy, weight=1.0)
@@ -97,7 +103,7 @@ class AIStreamProcessor:
             # Cleanup expired tracks
             stale_tracks = [
                 tid for tid, hist in self._history.items()
-                if tid not in current_track_ids and (now - hist[-1][2]) > 5.0
+                if tid not in current_track_ids and (not hist or (mono_now - hist[-1][2]) > 5.0)
             ]
             for tid in stale_tracks:
                 del self._history[tid]
@@ -114,15 +120,17 @@ class AIStreamProcessor:
                     new_events.append(ev)
                     self._recent_events.append(ev)
 
-            # 4. Notify listeners
-            for ev in new_events:
-                for cb in self._event_listeners:
-                    try:
-                        cb(ev)
-                    except Exception as exc:
-                        _log.debug("Event callback exception: %s", exc)
+            listeners = list(self._event_listeners)
 
-            return detections, new_events
+        # 4. Notify listeners outside lock to avoid reentrancy deadlocks
+        for ev in new_events:
+            for cb in listeners:
+                try:
+                    cb(ev)
+                except Exception as exc:
+                    _log.debug("Event callback exception: %s", exc)
+
+        return detections, new_events
 
     def get_status_summary(self) -> Dict[str, Any]:
         """Export real-time AI status for bridge and frontend catalog."""

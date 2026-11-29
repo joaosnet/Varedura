@@ -88,3 +88,21 @@ def test_csv_rows_are_contiguous_by_target_generation(tmp_path):
     with path.open(encoding="utf-8", newline="") as handle:
         ids = [row["target_id"] for row in csv.DictReader(handle)]
     assert ids == ["first", "first", "second"]
+
+
+def test_pdf_export_has_no_app_brand_escapes_xml_and_strips_emojis(tmp_path):
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        from PyPDF2 import PdfReader
+
+    target = PingTarget(
+        "gw", "Gateway 🏠 & <Local>", "192.168.1.1", TargetCategory.GATEWAY, ephemeral=True
+    )
+    history = NetworkSessionHistory()
+    history.add_result(_result(target, generation=1, latency=2.5), target)
+    path = history.export_pdf(tmp_path / "clean.pdf")
+    text = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
+    assert "varedura" not in text.lower()
+    assert "Gateway & <Local>" in text
+    assert "🏠" not in text

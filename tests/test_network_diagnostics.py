@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import socket
+import subprocess
+import sys
 import threading
 import time
 import types
+import urllib.error
 from datetime import datetime, timezone
 
 from monitor import network_diagnostics as nd
@@ -611,3 +615,277 @@ def test_route_parser_selects_lowest_metric_and_dns_filters_active_interface():
         '"ServerAddresses":["192.168.1.1"]}]}'
     )
     assert nd._parse_windows_dns(payload, interface_name="Corp") == ("10.0.0.53",)
+
+
+def test_windows_dns_command_forces_utf8_without_bom():
+    cmd = nd._windows_dns_command()
+    assert cmd[-1].startswith(
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+    )
+
+
+def test_subprocess_command_runner_drains_large_pipes_and_bounds_fallback(monkeypatch):
+    runner = nd.SubprocessCommandRunner()
+    res = runner.run(
+        (
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.write('A' * 20000); "
+                "sys.stderr.write('B' * 20000)"
+            ),
+        ),
+        timeout=3.0,
+    )
+    assert res.returncode == 0
+    assert not res.timed_out
+    assert res.stdout.startswith("AAAA")
+    assert res.stderr.startswith("BBBB")
+
+    # Bounded fallback communicate() when process lacks direct stdout/stderr pipes
+    timeouts = []
+
+    class StuckMockPopen:
+        def __init__(self, *_args, **_kwargs):
+            self.returncode = 0
+            self.pid = 999
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def communicate(self, timeout=None):
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired("mock", timeout or 0)
+
+    monkeypatch.setattr(nd.subprocess, "Popen", StuckMockPopen)
+    monkeypatch.setattr(nd, "_terminate_process", lambda _p: None)
+    stuck_res = runner.run(("mock",), timeout=0.5)
+    assert stuck_res.stdout == ""
+    assert all(t is not None for t in timeouts)
+
+
+def test_snapshot_collector_detects_android_and_uses_ip_route_get(monkeypatch):
+    monkeypatch.setattr("varedura.termux_env.is_android", lambda: True)
+    interface = _interface(name="wlan0", ipv4=("192.168.18.10",))
+    monkeypatch.setattr(nd, "_interface_addresses", lambda: (interface,))
+    monkeypatch.setattr(nd, "_read_dns_resolv_conf", lambda: ("1.1.1.1",))
+    monkeypatch.setattr(
+        nd,
+        "_collect_proxy_configuration",
+        lambda system, environ, **kwargs: nd.ProxyConfiguration(),
+    )
+    monkeypatch.setattr(
+        nd, "_process_security_flags", lambda cancel_event=None, deadline=None: (False, False)
+    )
+
+    class AndroidRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, args, **kwargs):
+            cmd = tuple(args)
+            self.calls.append(cmd)
+            if cmd == ("ip", "route", "show", "default"):
+                return nd.CommandResult(cmd, 0, stdout="")
+            if cmd == ("ip", "route", "get", "1.1.1.1"):
+                return nd.CommandResult(
+                    cmd, 0, stdout="1.1.1.1 via 192.168.18.1 dev wlan0 src 192.168.18.10\n"
+                )
+            return nd.CommandResult(cmd, 0, stdout="")
+
+    runner = AndroidRunner()
+    collector = nd.SnapshotCollector(command_runner=runner, platform_name=None, environ={})
+    assert collector.platform_name == "android"
+    snapshot = collector.collect(timeout=1.0)
+    assert snapshot.platform == "android"
+    assert snapshot.default_gateway == "192.168.18.1"
+    assert snapshot.active_interface == "wlan0"
+    assert ("ip", "route", "get", "1.1.1.1") in runner.calls
+
+
+def test_windows_ipv6_route_uses_lowest_metric_and_adapter_index_map(monkeypatch):
+    iface1 = nd.NetworkInterface(
+        name="Conexão Local", is_up=True, ipv6=("2001:db8::10",)
+    )
+    iface2 = nd.NetworkInterface(
+        name="Ethernet 2", is_up=True, ipv6=("2001:db8::20",)
+    )
+    monkeypatch.setattr(nd, "_interface_addresses", lambda: (iface1, iface2))
+    monkeypatch.setattr(
+        nd,
+        "_collect_proxy_configuration",
+        lambda system, environ, **kwargs: nd.ProxyConfiguration(),
+    )
+    monkeypatch.setattr(
+        nd, "_process_security_flags", lambda cancel_event=None, deadline=None: (False, False)
+    )
+    monkeypatch.setattr(
+        nd.socket,
+        "if_nametoindex",
+        lambda _name: (_ for _ in ()).throw(OSError("friendly alias rejected")),
+    )
+
+    class WinIPv6Runner:
+        def run(self, args, **kwargs):
+            cmd = tuple(args)
+            if cmd == ("route.exe", "print", "-4", "0.0.0.0"):
+                return nd.CommandResult(cmd, 0, stdout="")
+            if cmd == ("route.exe", "print", "-6", "::/0"):
+                return nd.CommandResult(
+                    cmd,
+                    0,
+                    stdout=(
+                        " 12   281 ::/0                     fe80::1\n"
+                        " 15    90 ::/0                     fe80::2\n"
+                    ),
+                )
+            payload = (
+                '{"Dns":[{"InterfaceAlias":"Conexão Local","ServerAddresses":["2001:4860:4860::8888"]},'
+                '{"InterfaceAlias":"Ethernet 2","ServerAddresses":["9.9.9.9"]}],'
+                '"Interfaces":[],'
+                '"Adapters":[{"Name":"Ethernet 2","InterfaceGuid":"11111111-1111-1111-1111-111111111111","InterfaceIndex":12},'
+                '{"Name":"Conexão Local","InterfaceGuid":"22222222-2222-2222-2222-222222222222","InterfaceIndex":15}]}'
+            )
+            return nd.CommandResult(cmd, 0, stdout=payload)
+
+    snapshot = nd.SnapshotCollector(
+        command_runner=WinIPv6Runner(),
+        platform_name="windows",
+        environ={},
+    ).collect(timeout=1.5)
+    assert snapshot.route_present
+    assert snapshot.default_gateway == "fe80::2"
+    assert snapshot.active_interface == "Conexão Local"
+    assert snapshot.dns_servers == ("2001:4860:4860::8888",)
+
+
+def test_windows_ipv4_on_link_and_localized_on_link_routes_accepted():
+    iface = _interface(name="Conexão Móvel", ipv4=("10.20.30.40",))
+    for label in ("On-link", "No vínculo"):
+        output = (
+            "          0.0.0.0          0.0.0.0      "
+            f"{label}      10.20.30.40     25\n"
+        )
+        gw, iface_name, present = nd._parse_route("windows", output, (iface,))
+        assert present is True
+        assert gw is None
+        assert iface_name == "Conexão Móvel"
+
+
+def test_http_4xx_5xx_is_not_misclassified_as_captive_portal():
+    for code in (404, 500, 503):
+        obs = nd.HttpObservation(
+            code,
+            "http://www.msftconnecttest.com/connecttest.txt",
+            body="Service Unavailable",
+        )
+        report = _diagnose(_snapshot(), FakeBackend(captive=obs))
+        captive_probe = report.probe(nd.ProbeKind.CAPTIVE_PORTAL)
+        assert captive_probe is not None
+        assert captive_probe.cause is not nd.FailureCause.CAPTIVE_PORTAL_DETECTED
+        assert report.state is not nd.NetworkState.CAPTIVE_PORTAL
+
+
+def test_vpn_detection_anchors_prefixes_and_ignores_isatap_teredo_and_idle_utun():
+    interfaces = (
+        nd.NetworkInterface("isatap.{1234}", True, ipv6=("fe80::5efe:10.0.0.2",)),
+        nd.NetworkInterface("Teredo Tunneling Pseudo-Interface", True, ipv6=("fe80::1",)),
+        nd.NetworkInterface("utun0", True, ipv6=("fe80::1",)),
+        nd.NetworkInterface("wgl0", True, ipv4=("192.168.1.50",)),
+    )
+    for item in interfaces:
+        assert not nd._is_vpn_interface(item, active_interface="en0")
+
+    assert nd._is_vpn_interface(
+        nd.NetworkInterface("wg0", True, ipv4=("10.0.0.2",)), active_interface="en0"
+    )
+    assert nd._is_vpn_interface(
+        nd.NetworkInterface("utun3", True, ipv4=("10.8.0.2",)), active_interface="en0"
+    )
+
+
+def test_system_probe_backend_http_get_attaches_https_handler_and_closes_http_error(
+    monkeypatch,
+):
+    installed_handlers = []
+    closed = {"flag": False}
+
+    class FakeOpener:
+        def open(self, req, timeout=None):
+            err = urllib.error.HTTPError(
+                req.full_url,
+                404,
+                "Not Found",
+                {"Content-Type": "text/plain"},
+                io.BytesIO(b"missing"),
+            )
+            orig_close = err.close
+
+            def tracked_close():
+                closed["flag"] = True
+                orig_close()
+
+            err.close = tracked_close
+            raise err
+
+    def fake_build_opener(*handlers):
+        installed_handlers.extend(handlers)
+        return FakeOpener()
+
+    monkeypatch.setattr(nd.urllib.request, "build_opener", fake_build_opener)
+    backend = nd.SystemProbeBackend()
+    obs = backend.http_get(
+        "http://example.com/test",
+        proxies={},
+        timeout=1.0,
+        cancel_event=None,
+    )
+    assert obs.status_code == 404
+    assert closed["flag"] is True
+    assert any(
+        isinstance(h, nd.urllib.request.HTTPSHandler) for h in installed_handlers
+    )
+
+
+def test_system_probe_backend_ping_rejects_option_injection_and_uses_ping_targets():
+    import pytest
+
+    runner = FakeCommandRunner("")
+    backend = nd.SystemProbeBackend(command_runner=runner)
+    with pytest.raises(ValueError, match="options"):
+        backend.ping("-n", timeout=1.0, cancel_event=None)
+    assert runner.calls == []
+
+    backend.ping("2606:4700:4700::1111", timeout=1.0, cancel_event=None)
+    assert runner.calls
+    assert "2606:4700:4700::1111" in runner.calls[0]
+
+
+def test_process_security_flags_respects_deadline(monkeypatch):
+    seen = []
+
+    class FakeProc:
+        def __init__(self, name):
+            self.info = {"name": name}
+
+    def fake_iter(_attrs):
+        for idx, name in enumerate(("proc1", "forticlient", "proc3")):
+            seen.append((idx, name))
+            yield FakeProc(name)
+
+    monkeypatch.setattr(nd.psutil, "process_iter", fake_iter)
+    fortinet, vpn = nd._process_security_flags(
+        deadline=time.monotonic() - 1.0
+    )
+    assert (fortinet, vpn) == (False, False)
+    assert seen == []

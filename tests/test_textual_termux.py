@@ -343,13 +343,11 @@ async def test_termux_onboarding_non_blocking_f12_and_screenshot(monkeypatch, tm
 
         # F12 toggles extra-keys page
         await pilot.press("f12")
-        await pilot.pause()
-        assert kbd_calls == ["toggled"]
+        await wait_until(lambda: kbd_calls == ["toggled"], pilot)
 
         # Macro das teclas extras ("\ntoggle-page\n") também aciona o alternador
         await pilot.press("ctrl+j", *"toggle-page", "ctrl+j")
-        await pilot.pause()
-        assert kbd_calls == ["toggled", "toggled"]
+        await wait_until(lambda: kbd_calls == ["toggled", "toggled"], pilot)
 
         # "\nnetscan\n": abre a ferramenta em vez de disparar os atalhos
         # das letras (o "s" abriria Configurações).
@@ -389,7 +387,7 @@ async def test_termux_onboarding_non_blocking_f12_and_screenshot(monkeypatch, tm
         # Screenshot opens SVG via termux-open / open_file_or_url
         svg_path = app.action_capture_screenshot()
         assert svg_path is not None and svg_path.exists()
-        assert opened == [str(svg_path)]
+        await wait_until(lambda: opened == [str(svg_path)], pilot)
 
 
 @pytest.mark.asyncio
@@ -448,7 +446,7 @@ async def test_termux_lol_disabled_and_outage_notifications(monkeypatch):
                 ),
                 run_generation=app._network_run_generation,
             )
-        assert len(sent_notifs) == 1
+        await wait_until(lambda: len(sent_notifs) == 1, pilot)
         assert sent_notifs[0][2] == "varedura-net"
 
         # Recovery sends once
@@ -464,5 +462,55 @@ async def test_termux_lol_disabled_and_outage_notifications(monkeypatch):
             ),
             run_generation=app._network_run_generation,
         )
-        assert len(sent_notifs) == 2
+        await wait_until(lambda: len(sent_notifs) == 2, pilot)
         assert "18 ms" in sent_notifs[1][1]
+
+
+@pytest.mark.asyncio
+async def test_termux_password_dialog_hides_value_width_resets_rows_and_tools_no_dup(
+    monkeypatch,
+):
+    tools = [TermuxTool("micro", "micro", ("micro",), "editor", "suspend")]
+    monkeypatch.setattr("varedura.termux_env.discover_termux_tools", lambda: tools)
+    monkeypatch.setattr("varedura.termux_env.has_native_dialog", lambda: True)
+    dialog_hints: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        "varedura.termux_env.native_text_dialog",
+        lambda title, hint="", numeric=False, password=False: (
+            dialog_hints.append((hint, password)),
+            None,
+        )[1],
+    )
+
+    app = VareduraTextualApp()
+    async with app.run_test(size=(56, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-tabs", TabbedContent).active = "termux"
+        await wait_until(lambda: "termux" in app._hydrated_tabs, pilot)
+        await wait_until(lambda: bool(list(app.query("#termux-tool-micro"))), pilot)
+
+        # Refreshing tools twice must not raise DuplicateIds
+        await app._refresh_termux_tools()
+        await app._refresh_termux_tools()
+        assert len(app.query("#termux-tool-micro")) == 1
+
+        # Width change resets _max_rows_seen (landscape orientation)
+        from types import SimpleNamespace
+
+        from cli.textual_termux_keys import TermuxKeysMixin
+
+        fake = SimpleNamespace(
+            size=SimpleNamespace(width=90, height=20),
+            _max_rows_seen=50,
+            _last_termux_width=56,
+        )
+        assert TermuxKeysMixin._keyboard_probably_open(fake) is False
+        assert fake._max_rows_seen == 20
+
+        # Password Input never leaks widget.value into native_text_dialog hint
+        pw = Input(value="super-secret-pw", placeholder="Enter password", password=True)
+        await app.mount(pw)
+        app._native_dialog_active = False
+        app.on_click(type("Evt", (), {"widget": pw})())
+        await wait_until(lambda: bool(dialog_hints), pilot)
+        assert dialog_hints[0] == ("Enter password", True)

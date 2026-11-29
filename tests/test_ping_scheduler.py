@@ -265,3 +265,22 @@ def test_non_icmp_failure_is_never_relabelled_as_filtered():
     assert last is not None
     assert last.status is PingStatus.DNS_ERROR
     scheduler.stop()
+
+
+def test_next_wake_delay_excludes_in_flight_targets():
+    clock = _Clock()
+    executor = _ManualExecutor()
+    scheduler = PingScheduler(
+        probe=lambda target, *, generation, **_kwargs: _result(target, generation),
+        executor=executor,
+        clock=clock,
+    )
+    scheduler.configure(_selection())
+    scheduler.poll(now=0.0)
+    assert scheduler.in_flight_count == 1
+    clock.value = 0.2
+    # In-flight target has next_due=0.0 (< clock), so without excluding in_flight
+    # next_wake_delay() would clamp to 0.01 (100 Hz busy-polling).
+    assert scheduler.next_wake_delay(maximum=0.25) == 0.25
+    executor.complete_all()
+    scheduler.stop()

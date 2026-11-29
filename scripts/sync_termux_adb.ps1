@@ -154,7 +154,7 @@ function Send-TarArchiveOverSsh {
         throw "Caminho remoto resolvido inesperado: '$ResolvedRemoteDir'"
     }
 
-    $tempArchive = [System.IO.Path]::GetTempFileName() + ".tar.gz"
+    $tempArchive = Join-Path ([System.IO.Path]::GetTempPath()) ("varedura-sync-" + [guid]::NewGuid().ToString("N") + ".tar.gz")
     try {
         $tarArgs = [System.Collections.Generic.List[string]]::new()
         $tarArgs.Add("-czf")
@@ -184,17 +184,22 @@ function Send-TarArchiveOverSsh {
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         try {
-            $fileStream = [System.IO.File]::OpenRead($tempArchive)
-            try {
-                $fileStream.CopyTo($proc.StandardInput.BaseStream)
-            } finally {
-                $fileStream.Dispose()
-            }
-            $proc.StandardInput.BaseStream.Flush()
-            $proc.StandardInput.BaseStream.Close()
-
             $outTask = $proc.StandardOutput.ReadToEndAsync()
             $errTask = $proc.StandardError.ReadToEndAsync()
+
+            try {
+                $fileStream = [System.IO.File]::OpenRead($tempArchive)
+                try {
+                    $fileStream.CopyTo($proc.StandardInput.BaseStream)
+                } finally {
+                    $fileStream.Dispose()
+                }
+                $proc.StandardInput.BaseStream.Flush()
+                $proc.StandardInput.BaseStream.Close()
+            } catch [System.IO.IOException] {
+                # O processo remoto pode ter encerrado antes de consumir todo o stream.
+            }
+
             $proc.WaitForExit()
 
             $stdout = $outTask.GetAwaiter().GetResult()
@@ -322,11 +327,6 @@ if command -v git >/dev/null 2>&1; then
         fi
     elif ! git -C "$TARGET_DIR" remote get-url origin >/dev/null 2>&1; then
         git -C "$TARGET_DIR" remote add origin https://github.com/joaosnet/Varedura.git
-    fi
-
-    git -C "$TARGET_DIR" add -A
-    if ! git -C "$TARGET_DIR" diff --cached --quiet; then
-        git -C "$TARGET_DIR" -c user.name=Varedura -c user.email=varedura@local commit -q -m "chore(sync): ADB sync snapshot"
     fi
 else
     echo "Aviso: git ainda nao instalado no Termux; inicializacao de .git adiada."

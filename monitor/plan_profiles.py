@@ -17,10 +17,12 @@ from typing import Iterable, Mapping, Sequence
 
 MAX_PROFILES = 8
 DEFAULT_CYCLE_DAYS = 30
-# Regulamento de qualidade da ANATEL para banda larga: média do período e
-# medição instantânea mínimas, em % da velocidade contratada.
+# Padrão quando o plano não escolhe outra régua (ver
+# ``monitor/contract_compliance.py``): média do período e medição instantânea
+# mínimas, em % da velocidade contratada.
 AVERAGE_MIN_PCT = 80.0
 INSTANT_MIN_PCT = 40.0
+DEFAULT_REFERENCE_PRESET = "br_anatel"
 
 
 class PlanKind(StrEnum):
@@ -43,6 +45,9 @@ class ActiveNetwork:
     ssid: str = ""
     gateway: str = ""
     interface: str = ""
+    # Velocidade negociada do adaptador (0 = desconhecida). Fora da comparação:
+    # no Wi-Fi ela oscila e não significa que a rede mudou.
+    link_mbps: float = field(default=0.0, compare=False)
 
     def describe(self) -> str:
         if self.kind is NetworkKind.WIFI:
@@ -94,6 +99,27 @@ class PlanProfile:
     match_kind: str = ""  # "", "wifi", "mobile", "ethernet"
     match_ssid: str = ""
     match_gateway: str = ""
+    # --- Termos do contrato (todos opcionais; vazio/0 = o plano não prevê) ---
+    whatsapp: str = ""  # só dígitos, com DDI (ex.: 5591...)
+    contract_date: str = ""  # ISO: início da fidelidade
+    fidelity_months: int = 0
+    fidelity_benefit: float = 0.0  # benefício total devolvido na rescisão
+    monthly_price: float = 0.0  # preço cheio
+    promo_price: float = 0.0  # preço durante a fidelidade/promoção
+    due_day: int = 0  # dia de vencimento (1-31)
+    currency: str = "R$"
+    # Só medições por cabo valem para o veredito (cláusula comum em fibra).
+    wired_only: bool = False
+    reference_preset: str = DEFAULT_REFERENCE_PRESET
+    # Limites próprios; 0 = usa o valor do preset.
+    ref_avg_pct: float = 0.0
+    ref_instant_pct: float = 0.0
+    ref_latency_ms: float = 0.0
+    ref_jitter_ms: float = 0.0
+    ref_loss_pct: float = 0.0
+    ref_availability_pct: float = 0.0
+    contract_number: str = ""
+    installation_address: str = ""
 
     @property
     def has_speed_reference(self) -> bool:
@@ -102,6 +128,14 @@ class PlanProfile:
     @property
     def has_quota(self) -> bool:
         return self.quota_gb > 0
+
+    @property
+    def has_fidelity(self) -> bool:
+        return self.fidelity_months > 0 and bool(self.contract_date)
+
+    @property
+    def effective_price(self) -> float:
+        return self.promo_price or self.monthly_price
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -125,7 +159,43 @@ class PlanProfile:
         except (OverflowError, ValueError):
             cycle_days = DEFAULT_CYCLE_DAYS
         profile_id = _text(raw.get("id"), 40) or new_profile_id(name)
+
+        def _int(key: str, low: int, high: int) -> int:
+            try:
+                number = int(_number(raw.get(key)))
+            except (OverflowError, ValueError):
+                return 0
+            return number if low <= number <= high else 0
+
+        def _pct(key: str) -> float:
+            value = _number(raw.get(key))
+            return value if value <= 100 else 0.0
+
+        wired_raw = raw.get("wired_only")
+        # Sem escolha gravada: planos fixos nascem com a regra de cabo ligada.
+        wired_only = (
+            bool(wired_raw) if isinstance(wired_raw, bool) else kind is PlanKind.FIXED
+        )
+        preset = _text(raw.get("reference_preset"), 24) or DEFAULT_REFERENCE_PRESET
         return cls(
+            whatsapp="".join(ch for ch in str(raw.get("whatsapp") or "") if ch.isdigit())[:15],
+            contract_date=_iso_date(raw.get("contract_date")),
+            fidelity_months=_int("fidelity_months", 1, 120),
+            fidelity_benefit=_number(raw.get("fidelity_benefit")),
+            monthly_price=_number(raw.get("monthly_price")),
+            promo_price=_number(raw.get("promo_price")),
+            due_day=_int("due_day", 1, 31),
+            currency=_text(raw.get("currency"), 6) or "R$",
+            wired_only=wired_only and kind is PlanKind.FIXED,
+            reference_preset=preset,
+            ref_avg_pct=_pct("ref_avg_pct"),
+            ref_instant_pct=_pct("ref_instant_pct"),
+            ref_latency_ms=_number(raw.get("ref_latency_ms")),
+            ref_jitter_ms=_number(raw.get("ref_jitter_ms")),
+            ref_loss_pct=_pct("ref_loss_pct"),
+            ref_availability_pct=_pct("ref_availability_pct"),
+            contract_number=_text(raw.get("contract_number"), 60),
+            installation_address=_text(raw.get("installation_address"), 160),
             id=profile_id,
             name=name,
             kind=kind,
@@ -331,22 +401,22 @@ def evaluate_speed(
         return SpeedVerdict(has_reference=has_reference)
     downs = [max(0.0, sample.down_mbps) for sample in samples]
     # Upload 0 = não medido pelo provedor: fica fora de média e veredito.
-    ups = [sample.up_mbps for sample in samples if sample.up_mbps > 0] or [0.0]
+    ups = [sample.up_mbps for sample in samples if sample.up_mbps > 0]
     base = dict(
         samples=len(samples),
         has_reference=has_reference,
         avg_down=fmean(downs),
-        avg_up=fmean(ups),
+        avg_up=fmean(ups) if ups else 0.0,
         min_down=min(downs),
-        min_up=min(ups),
+        min_up=min(ups) if ups else 0.0,
         max_down=max(downs),
-        max_up=max(ups),
+        max_up=max(ups) if ups else 0.0,
     )
     if not has_reference or profile is None:
         return SpeedVerdict(**base)
 
     pct_down = base["avg_down"] / profile.down_mbps * 100 if profile.down_mbps else None
-    pct_up = base["avg_up"] / profile.up_mbps * 100 if profile.up_mbps else None
+    pct_up = base["avg_up"] / profile.up_mbps * 100 if (profile.up_mbps and ups) else None
     checks = [pct for pct in (pct_down, pct_up) if pct is not None]
     violations = 0
     for sample in samples:
@@ -452,10 +522,13 @@ def quota_status(
 
 def apply_profile(profile: PlanProfile | None, network: ActiveNetwork | None = None) -> None:
     """Único ponto que propaga o plano para o teste de velocidade e o relatório."""
+    from monitor.contract_compliance import reference_for
     from monitor.speed_tester import speed_config
 
     speed_config.velocidade_contratada_down = profile.down_mbps if profile else 0.0
     speed_config.velocidade_contratada_up = profile.up_mbps if profile else 0.0
+    preset, reference = reference_for(profile)
+    speed_config.percentual_minimo = reference.avg_min_pct if preset.verdict else 0.0
 
     import monitor.stalker as stalker
 

@@ -215,6 +215,13 @@ class XiongmaiNetIPClient:
         self._lock = threading.RLock()
         self._connected = False
         self._device_info: Dict[str, Any] = {}
+        self._recv_buf = bytearray()
+        self._ptz_stop_timer: Optional[threading.Timer] = None
+
+    def _cancel_ptz_timer_locked(self) -> None:
+        if self._ptz_stop_timer is not None:
+            self._ptz_stop_timer.cancel()
+            self._ptz_stop_timer = None
 
     def _get_seq(self) -> int:
         with self._lock:
@@ -228,6 +235,7 @@ class XiongmaiNetIPClient:
                 return True
 
             try:
+                self._recv_buf.clear()
                 self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 self._sock.settimeout(self.timeout)
                 self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -294,6 +302,7 @@ class XiongmaiNetIPClient:
     def close(self) -> None:
         """Close NetIP connection and send logout."""
         with self._lock:
+            self._cancel_ptz_timer_locked()
             if self._sock:
                 try:
                     if self._connected and self.session_id:
@@ -312,34 +321,70 @@ class XiongmaiNetIPClient:
                 except Exception:
                     pass
                 self._sock = None
+            self._recv_buf.clear()
             self._connected = False
             self.session_id = 0
 
     def _send_and_receive(self, pkt: NetIPPacket, timeout: Optional[float] = None) -> Optional[NetIPPacket]:
-        """Send a packet and receive matching response."""
-        if not self._sock:
-            return None
+        """Send a packet and receive matching (optionally multi-packet) response."""
+        with self._lock:
+            if not self._sock:
+                return None
 
-        actual_timeout = timeout or self.timeout
-        self._sock.settimeout(actual_timeout)
+            actual_timeout = self.timeout if timeout is None else timeout
+            deadline = time.monotonic() + actual_timeout
+            expected_msg_id = pkt.msg_id + 1
+            fragments: Dict[int, bytes] = {}
 
-        try:
-            self._sock.sendall(pkt.to_bytes())
-            recv_buf = bytearray()
-            start_time = time.time()
+            try:
+                self._sock.sendall(pkt.to_bytes())
 
-            while time.time() - start_time < actual_timeout:
-                chunk = self._sock.recv(4096)
-                if not chunk:
-                    break
-                recv_buf.extend(chunk)
-                resp_pkt, consumed = NetIPPacket.from_bytes(bytes(recv_buf))
-                if resp_pkt:
-                    return resp_pkt
-        except Exception as exc:
-            _log.debug("NetIP send/recv error on %s:%d: %s", self.host, self.port, exc)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.close()
+                        return None
+                    self._sock.settimeout(remaining)
+                    chunk = self._sock.recv(4096)
+                    if not chunk:
+                        self.close()
+                        return None
+                    self._recv_buf.extend(chunk)
 
-        return None
+                    while self._recv_buf:
+                        resp_pkt, consumed = NetIPPacket.from_bytes(bytes(self._recv_buf))
+                        if consumed > 0:
+                            del self._recv_buf[:consumed]
+                        if resp_pkt is None:
+                            if consumed == 0:
+                                break
+                            continue
+
+                        if resp_pkt.msg_id != expected_msg_id:
+                            continue
+                        if resp_pkt.sequence_number not in (pkt.sequence_number, 0):
+                            continue
+
+                        if resp_pkt.total_packet <= 1:
+                            return resp_pkt
+
+                        fragments[resp_pkt.cur_packet] = resp_pkt.payload
+                        if all(i in fragments for i in range(resp_pkt.total_packet)):
+                            assembled = b"".join(
+                                fragments[i] for i in range(resp_pkt.total_packet)
+                            )
+                            return NetIPPacket(
+                                session_id=resp_pkt.session_id,
+                                sequence_number=resp_pkt.sequence_number,
+                                total_packet=1,
+                                cur_packet=0,
+                                msg_id=resp_pkt.msg_id,
+                                payload=assembled,
+                            )
+            except Exception as exc:
+                _log.debug("NetIP send/recv error on %s:%d: %s", self.host, self.port, exc)
+                self.close()
+                return None
 
     def send_keepalive(self) -> bool:
         """Send NetIP keepalive ping."""
@@ -375,6 +420,31 @@ class XiongmaiNetIPClient:
                 return self._device_info
             return {}
 
+    def _send_ptz_command_locked(
+        self, command: PTZCommand | str, channel: int = 0, step: int = 4
+    ) -> bool:
+        cmd_str = command.value if isinstance(command, PTZCommand) else str(command)
+        payload = {
+            "Name": "OPPTZControl",
+            "OPPTZControl": {
+                "Command": cmd_str,
+                "Parameter": {
+                    "Channel": channel,
+                    "Step": max(1, min(step, 8)),
+                },
+            },
+            "SessionID": f"0x{self.session_id:08x}",
+        }
+        raw = json.dumps(payload).encode("utf-8") + b"\n\x00"
+        pkt = NetIPPacket(
+            session_id=self.session_id,
+            sequence_number=self._get_seq(),
+            msg_id=NetIPMsgId.PTZ_REQ,
+            payload=raw,
+        )
+        resp = self._send_and_receive(pkt)
+        return resp is not None and (resp.get_json() or {}).get("Ret") == 100
+
     def ptz_control(
         self,
         command: PTZCommand | str,
@@ -385,46 +455,31 @@ class XiongmaiNetIPClient:
         """Send PTZ directional or zoom command.
 
         If stop_after_delay > 0 and command is not STOP, automatically schedules
-        or sends a PTZ STOP command after the requested duration.
+        a cancellable PTZ STOP timer after the requested duration.
         """
         with self._lock:
+            self._cancel_ptz_timer_locked()
             if not self.connect():
                 return False
 
             cmd_str = command.value if isinstance(command, PTZCommand) else str(command)
-
-            payload = {
-                "Name": "OPPTZControl",
-                "OPPTZControl": {
-                    "Command": cmd_str,
-                    "Parameter": {
-                        "Channel": channel,
-                        "Step": max(1, min(step, 8)),
-                    },
-                },
-                "SessionID": f"0x{self.session_id:08x}",
-            }
-            raw = json.dumps(payload).encode("utf-8") + b"\n\x00"
-            pkt = NetIPPacket(
-                session_id=self.session_id,
-                sequence_number=self._get_seq(),
-                msg_id=NetIPMsgId.PTZ_REQ,
-                payload=raw,
-            )
-            resp = self._send_and_receive(pkt)
-            ok = resp is not None and (resp.get_json() or {}).get("Ret") == 100
+            ok = self._send_ptz_command_locked(cmd_str, channel=channel, step=step)
 
             if ok and stop_after_delay > 0 and cmd_str != PTZCommand.STOP.value:
-                # Spawn quick thread to stop movement
                 def _delayed_stop() -> None:
-                    time.sleep(stop_after_delay)
-                    try:
-                        self.ptz_stop(channel=channel)
-                    except Exception:
-                        pass
+                    with self._lock:
+                        self._ptz_stop_timer = None
+                        if not self._connected or not self._sock:
+                            return
+                        try:
+                            self._send_ptz_command_locked(PTZCommand.STOP, channel=channel, step=4)
+                        except Exception:
+                            pass
 
-                t = threading.Thread(target=_delayed_stop, daemon=True, name="xiongmai_ptz_stop")
-                t.start()
+                timer = threading.Timer(stop_after_delay, _delayed_stop)
+                timer.daemon = True
+                self._ptz_stop_timer = timer
+                timer.start()
 
             return ok
 
@@ -461,7 +516,7 @@ class XiongmaiNetIPClient:
             payload_bytes = resp.payload
             jpeg_start = payload_bytes.find(b"\xff\xd8")
             if jpeg_start >= 0:
-                jpeg_end = payload_bytes.find(b"\xff\xd9", jpeg_start)
+                jpeg_end = payload_bytes.rfind(b"\xff\xd9", jpeg_start)
                 if jpeg_end >= 0:
                     return bytes(payload_bytes[jpeg_start : jpeg_end + 2])
                 return bytes(payload_bytes[jpeg_start:])
@@ -605,11 +660,21 @@ class SofiaP2PClient:
                     sock.sendto(raw_req, (ip, srv_port))
                     data, _ = sock.recvfrom(2048)
                     resp = json.loads(data.decode("utf-8", errors="ignore"))
-                    if resp.get("Ret") == 100 or "PeerIP" in resp:
+                    if isinstance(resp, dict) and (resp.get("Ret") == 100 or "PeerIP" in resp):
                         peer_ip = resp.get("PeerIP")
-                        peer_port = resp.get("PeerPort", DEFAULT_NETIP_PORT)
-                        self.peer_endpoint = (peer_ip, peer_port)
-                        self.session_token = resp.get("SessionToken", "")
+                        raw_port = resp.get("PeerPort", DEFAULT_NETIP_PORT)
+                        if not isinstance(peer_ip, str) or not peer_ip.strip():
+                            continue
+                        if isinstance(raw_port, bool):
+                            continue
+                        try:
+                            peer_port = int(raw_port)
+                        except (TypeError, ValueError):
+                            continue
+                        if not (1 <= peer_port <= 65535):
+                            continue
+                        self.peer_endpoint = (peer_ip.strip(), peer_port)
+                        self.session_token = str(resp.get("SessionToken", ""))
 
                         # Send UDP hole punch probes to peer
                         for _ in range(3):

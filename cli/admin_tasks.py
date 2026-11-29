@@ -23,20 +23,24 @@ def parse_args(argv: list[str] | None = None):
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cleaner = WSLDockerCleaner()
-    if not cleaner.is_admin():
-        # Guard: If we are not admin, print error and exit non-zero
-        print(t("admin.must_be_admin"))
-        return 1
-    if args.task == "compact_vhdx":
-        res = cleaner.compact_vhdx_files()
-        print(t("admin.compact_result", result=res))
-        return 0 if res else 1
-    if args.task == "configure_sparse":
-        res = cleaner.configure_wsl_sparse()
-        print(t("admin.sparse_result", result=res))
-        return 0 if res else 1
-    # unreachable
-    return 2
+    try:
+        if not cleaner.is_admin():
+            # Guard: If we are not admin, print error and exit non-zero
+            print(t("admin.must_be_admin"))
+            return 1
+        if args.task == "compact_vhdx":
+            res = cleaner.compact_vhdx_files()
+            print(t("admin.compact_result", result=res))
+            return 0 if res else 1
+        if args.task == "configure_sparse":
+            res = cleaner.configure_wsl_sparse()
+            print(t("admin.sparse_result", result=res))
+            return 0 if res else 1
+        # unreachable
+        return 2
+    finally:
+        if hasattr(cleaner, "close"):
+            cleaner.close()
 
 
 if __name__ == "__main__":

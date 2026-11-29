@@ -28,6 +28,12 @@ USAGE_FILE = Path.home() / ".varedura_usage.json"
 SPEED_HISTORY_FILE = Path.home() / ".varedura_speed_history.jsonl"
 SAVE_INTERVAL_SECONDS = 60.0
 MAX_SPEED_RECORDS = 5000
+# Versão da detecção do meio físico gravada em cada medição.  No Windows, as
+# medições sem essa marca vieram de uma detecção que chamava Wi-Fi de cabo
+# quando o sistema escondia o nome da rede: "cabo" antigo vira "não identificado"
+# (fica fora do veredito de planos que só aceitam aferição por cabo).
+MEDIA_DETECTION_VERSION = 2
+LEGACY_WIRED_UNRELIABLE = os.name == "nt"
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -170,6 +176,7 @@ def record_speed_sample(sample: SpeedSample, path: Path | None = None) -> None:
             "server": sample.server,
             "profile": sample.profile_id,
             "net": sample.network_kind,
+            "mv": MEDIA_DETECTION_VERSION,
         },
         ensure_ascii=False,
     )
@@ -179,6 +186,13 @@ def record_speed_sample(sample: SpeedSample, path: Path | None = None) -> None:
                 handle.write(line + "\n")
         except OSError:
             pass
+
+
+def _stored_medium(raw: dict) -> str:
+    medium = str(raw.get("net") or "")
+    if medium == "ethernet" and LEGACY_WIRED_UNRELIABLE and not raw.get("mv"):
+        return ""
+    return medium
 
 
 def load_speed_samples(
@@ -207,7 +221,7 @@ def load_speed_samples(
                 provider=str(raw.get("provider") or ""),
                 server=str(raw.get("server") or ""),
                 profile_id=str(raw.get("profile") or ""),
-                network_kind=str(raw.get("net") or ""),
+                network_kind=_stored_medium(raw),
             )
         except (KeyError, TypeError, ValueError):
             continue

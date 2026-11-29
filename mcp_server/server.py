@@ -9,13 +9,16 @@ Usage:
     uv run python -m mcp_server          # stdio transport (default)
 """
 
+from collections.abc import Sequence
 import json
+import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from rich.console import Console
 from docker_cleaner.core import WSLDockerCleaner
 
 mcp = FastMCP(
@@ -29,14 +32,15 @@ mcp = FastMCP(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _run_cmd(command: str, timeout: int = 120) -> dict[str, Any]:
-    """Run a shell command and return structured result."""
+def _run_cmd(command: Sequence[str] | str, timeout: int = 120) -> dict[str, Any]:
+    """Run a command without a shell and return structured result."""
+    cmd = shlex.split(command) if isinstance(command, str) else list(command)
     try:
         result = subprocess.run(
-            command,
+            cmd,
             capture_output=True,
             text=True,
-            shell=True,
+            shell=False,
             timeout=timeout,
         )
         return {
@@ -52,7 +56,7 @@ def _run_cmd(command: str, timeout: int = 120) -> dict[str, Any]:
 
 def _is_docker_running() -> bool:
     """Check whether Docker daemon is reachable."""
-    r = _run_cmd("docker ps", timeout=15)
+    r = _run_cmd(["docker", "ps"], timeout=15)
     return r["returncode"] == 0
 
 
@@ -110,8 +114,8 @@ def docker_status() -> str:
     if not _is_docker_running():
         return json.dumps({"error": "Docker is not running"}, indent=2)
 
-    df = _run_cmd("docker system df")
-    ps = _run_cmd("docker ps --format '{{.ID}}  {{.Image}}  {{.Status}}  {{.Names}}'")
+    df = _run_cmd(["docker", "system", "df"])
+    ps = _run_cmd(["docker", "ps", "--format", "{{.ID}}  {{.Image}}  {{.Status}}  {{.Names}}"])
 
     return json.dumps(
         {
@@ -152,7 +156,7 @@ def docker_quick_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
     Returns the space reclaimed by each step (when executed).
     """
     if dry_run:
-        usage = _run_cmd("docker system df")["stdout"] if _is_docker_running() else None
+        usage = _run_cmd(["docker", "system", "df"])["stdout"] if _is_docker_running() else None
         return _dry_run_preview(
             "docker_quick_cleanup",
             _QUICK_CLEANUP_ACTIONS,
@@ -170,20 +174,26 @@ def docker_quick_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
         )
 
     cleaner = WSLDockerCleaner()
-    success = cleaner.docker_cleanup(
-        steps=("containers", "images", "volumes", "networks", "system", "builder")
-    )
-    return json.dumps(
-        {
-            "executed": True,
-            "success": success,
-            "running_containers_preserved": True,
-            "steps": [result.to_dict() for result in cleaner.last_cleanup_results],
-            "timestamp": datetime.now().isoformat(),
-        },
-        indent=2,
-        ensure_ascii=False,
-    )
+    if hasattr(cleaner, "console"):
+        cleaner.console = Console(stderr=True)
+    try:
+        success = cleaner.docker_cleanup(
+            steps=("containers", "images", "volumes", "networks", "system", "builder")
+        )
+        return json.dumps(
+            {
+                "executed": True,
+                "success": success,
+                "running_containers_preserved": True,
+                "steps": [result.to_dict() for result in cleaner.last_cleanup_results],
+                "timestamp": datetime.now().isoformat(),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    finally:
+        if hasattr(cleaner, "close"):
+            cleaner.close()
 
 
 _FULL_CLEANUP_ACTIONS = [
@@ -219,30 +229,43 @@ def docker_full_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
     if not confirmed:
         return _confirmation_required("docker_full_cleanup", _FULL_CLEANUP_ACTIONS)
 
-    cleaner = WSLDockerCleaner()
-    quick_success = cleaner.docker_cleanup(
-        steps=("containers", "images", "volumes", "networks", "system", "builder")
-    )
-    quick_steps = [result.to_dict() for result in cleaner.last_cleanup_results]
-    stop_success = cleaner.stop_docker_wsl()
-    compact_success = cleaner.compact_vhdx_files()
+    if not _is_docker_running():
+        return json.dumps(
+            {"executed": False, "success": False, "error": "Docker is not running"},
+            indent=2,
+            ensure_ascii=False,
+        )
 
-    full_result: dict[str, Any] = {
-        "executed": True,
-        "success": quick_success and stop_success and compact_success,
-        "running_containers_preserved": True,
-        "quick_cleanup": {
-            "success": quick_success,
-            "steps": quick_steps,
-        },
-        "docker_wsl_shutdown": {"success": stop_success},
-        "vhdx_compaction": {
-            "success": compact_success,
-            "steps": [result.to_dict() for result in cleaner.last_compaction_results],
-        },
-        "timestamp": datetime.now().isoformat(),
-    }
-    return json.dumps(full_result, indent=2, ensure_ascii=False)
+    cleaner = WSLDockerCleaner()
+    if hasattr(cleaner, "console"):
+        cleaner.console = Console(stderr=True)
+    try:
+        quick_success = cleaner.docker_cleanup(
+            steps=("containers", "images", "volumes", "networks", "system", "builder")
+        )
+        quick_steps = [result.to_dict() for result in cleaner.last_cleanup_results]
+        stop_success = cleaner.stop_docker_wsl()
+        compact_success = cleaner.compact_vhdx_files()
+
+        full_result: dict[str, Any] = {
+            "executed": True,
+            "success": quick_success and stop_success and compact_success,
+            "running_containers_preserved": True,
+            "quick_cleanup": {
+                "success": quick_success,
+                "steps": quick_steps,
+            },
+            "docker_wsl_shutdown": {"success": stop_success},
+            "vhdx_compaction": {
+                "success": compact_success,
+                "steps": [result.to_dict() for result in cleaner.last_compaction_results],
+            },
+            "timestamp": datetime.now().isoformat(),
+        }
+        return json.dumps(full_result, indent=2, ensure_ascii=False)
+    finally:
+        if hasattr(cleaner, "close"):
+            cleaner.close()
 
 
 @mcp.tool()
