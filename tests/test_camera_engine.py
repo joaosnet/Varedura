@@ -72,3 +72,66 @@ def test_camera_fleet_manager():
 
     fleet.close_all()
     assert len(fleet.list_cameras()) == 0
+
+
+def test_camera_engine_url_encoding_empty_username_and_ipv6():
+    src = UnifiedCameraSource(
+        url="rtsps://[::1]:7441/live/main?token=abc&hd=1",
+        username="",
+        password="p@ss:word/1",
+    )
+    assert src.username == ""
+    built = src.get_rtsp_url()
+    assert built == "rtsps://:p%40ss%3Aword%2F1@[::1]:7441/live/main?token=abc&hd=1"
+
+    src_no_auth = UnifiedCameraSource(url="rtsp://192.168.1.10:8554/ch1")
+    assert src_no_auth.username == ""
+    assert src_no_auth.get_rtsp_url() == "rtsp://192.168.1.10:8554/ch1"
+
+
+def test_camera_engine_snapshot_uses_timeout_and_redacts_logs(monkeypatch, caplog):
+    import logging
+    import subprocess
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        raise RuntimeError("boom on rtsp://admin:SuperSecret@10.0.0.5:554/live")
+
+    monkeypatch.setattr("rtsp.camera_engine.subprocess.run", fake_run)
+    src = UnifiedCameraSource("rtsp://admin:SuperSecret@10.0.0.5:554/live", camera_id="cam_x")
+
+    with caplog.at_level(logging.DEBUG, logger="varedura.camera_engine"):
+        assert src.capture_snapshot(timeout=2.0) is None
+
+    assert any("rtsp://<redacted>" in rec.message for rec in caplog.records)
+    assert all("SuperSecret" not in rec.message for rec in caplog.records)
+
+    # Also check successful command flags
+    calls.clear()
+    monkeypatch.setattr(
+        "rtsp.camera_engine.subprocess.run",
+        lambda cmd, **kwargs: calls.append((cmd, kwargs))
+        or subprocess.CompletedProcess(cmd, 0, stdout=b"\xff\xd8" + b"x" * 600, stderr=b""),
+    )
+    snap = src.capture_snapshot(timeout=2.0)
+    assert snap is not None
+    cmd, kwargs = calls[0]
+    assert "-stimeout" not in cmd
+    assert "-timeout" in cmd and cmd[cmd.index("-timeout") + 1] == "2000000"
+    assert "-nostdin" in cmd
+    assert kwargs["stdin"] is subprocess.DEVNULL
+
+
+def test_register_camera_closes_replaced_camera():
+    fleet = CameraFleetManager()
+    cam1 = fleet.register_camera("rtsp://192.168.1.10/ch1", camera_id="same_id")
+    closed = []
+    orig_close = cam1.close
+    cam1.close = lambda: (closed.append(True), orig_close())[1]
+
+    cam2 = fleet.register_camera("rtsp://192.168.1.11/ch2", camera_id="same_id")
+    assert closed == [True]
+    assert fleet.get_camera("same_id") is cam2
+    fleet.close_all()

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
+from collections.abc import Sequence
+import shlex
 import subprocess
 import os
 import re
 import sys
+import threading
 import time
 import shutil
 import tempfile
+import uuid
 from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
@@ -119,8 +124,15 @@ def _strip_powershell_clixml(text: str) -> str:
     return cleaned.strip()
 
 
+_UNSET = object()
+
+
 class WSLDockerCleaner:
-    def __init__(self, console: Optional[Console] = None):
+    def __init__(
+        self,
+        console: Optional[Console] = None,
+        daily_log_writer: object = _UNSET,
+    ):
         self.log_messages = []
         self.total_space_saved = 0
         self.console = console or Console()
@@ -128,13 +140,57 @@ class WSLDockerCleaner:
         self.silent_console = False
         self.last_cleanup_results: list[CleanupStepResult] = []
         self.last_compaction_results: list[CleanupStepResult] = []
-        self.daily_log_writer = None
-        try:
-            from cli.richlog import DailyLogWriter
+        self._elevated_temp_paths_lock = threading.Lock()
+        self._elevated_temp_paths: dict[str, tuple[str, ...]] = {}
+        self._daily_log_writer = None
+        self._daily_log_disabled = False
+        self._daily_log_initialized = False
+        if daily_log_writer is None:
+            self._daily_log_disabled = True
+            self._daily_log_initialized = True
+        elif daily_log_writer is not _UNSET:
+            self._daily_log_writer = daily_log_writer
+            self._daily_log_initialized = True
 
-            self.daily_log_writer = DailyLogWriter()
-        except Exception:
-            self.daily_log_writer = None
+    @property
+    def daily_log_writer(self):
+        return self._daily_log_writer
+
+    @daily_log_writer.setter
+    def daily_log_writer(self, value) -> None:
+        self._daily_log_writer = value
+        self._daily_log_initialized = True
+        self._daily_log_disabled = value is None
+
+    def _get_daily_log_writer(self):
+        if self._daily_log_disabled:
+            return None
+        if not self._daily_log_initialized:
+            self._daily_log_initialized = True
+            try:
+                from cli.richlog import DailyLogWriter
+
+                self._daily_log_writer = DailyLogWriter()
+            except Exception:
+                self._daily_log_writer = None
+        return self._daily_log_writer
+
+    def close(self) -> None:
+        writer = self._daily_log_writer
+        self._daily_log_writer = None
+        self._daily_log_initialized = True
+        self._daily_log_disabled = True
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> WSLDockerCleaner:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def log(self, message, level="INFO"):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -142,10 +198,11 @@ class WSLDockerCleaner:
         if not getattr(self, 'silent_console', False):
             self.console.print(f"[bold]{timestamp}[/bold] [{level}] {message}")
         self.log_messages.append(log_msg)
-        if self.daily_log_writer:
+        writer = self._get_daily_log_writer()
+        if writer:
             try:
-                self.daily_log_writer.write(f"[{level}] {message}\n")
-                self.daily_log_writer.flush()
+                writer.write(f"[{level}] {message}\n")
+                writer.flush()
             except Exception:
                 pass
         # Also log via standard logging so the UI logger captures it
@@ -183,9 +240,23 @@ class WSLDockerCleaner:
             self.log(t("cleanup.error_executing", error=str(e)), "ERROR")
             return None
 
+    async def _terminate_and_reap(self, process) -> None:
+        if process is None or process.returncode is not None:
+            return
+        try:
+            process.kill()
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except BaseException:
+            pass
+
     async def run_command_async(
         self,
-        command: str,
+        command: str | Sequence[str],
         shell: bool = True,
         stream_callback: Optional[Callable[[str], None]] = None,
         timeout: float = 300.0,
@@ -194,12 +265,13 @@ class WSLDockerCleaner:
 
         Args:
             command: Comando a ser executado
-            shell: Se True, executa via shell; se False, comando deve ser lista
+            shell: Se True, executa via shell; se False, comando deve ser lista/tupla ou string
             stream_callback: Função chamada para cada linha de saída (stdout/stderr)
 
         Returns:
             CompletedProcess com returncode, stdout e stderr
         """
+        process = None
         try:
             if stream_callback:
                 stream_callback(f"{t('cleanup.executing', cmd=command)}\n")
@@ -208,32 +280,53 @@ class WSLDockerCleaner:
 
             # Criar subprocess baseado no tipo (shell ou exec)
             if shell:
+                shell_cmd = (
+                    (subprocess.list2cmdline(command) if IS_WINDOWS else shlex.join(command))
+                    if isinstance(command, (list, tuple))
+                    else command
+                )
                 process = await asyncio.create_subprocess_shell(
-                    command,
+                    shell_cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
             else:
-                # Se não for shell, command deve ser uma lista
-                cmd_list = command if isinstance(command, list) else command.split()
+                if isinstance(command, (list, tuple)):
+                    cmd_list = [str(part) for part in command]
+                else:
+                    cmd_list = shlex.split(command)
                 process = await asyncio.create_subprocess_exec(
                     *cmd_list,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
 
-            # Funções para ler streams em tempo real
-            stdout_lines = []
-            stderr_lines = []
+            # Funções para ler streams em tempo real sem LimitOverrunError de readline()
+            stdout_lines: list[str] = []
+            stderr_lines: list[str] = []
 
             async def stream_reader(stream, is_stderr=False):
-                """Lê stream linha por linha e chama callback."""
+                """Lê stream em blocos de 4 KiB e divide linhas incrementalmente."""
+                if stream is None:
+                    return
                 lines_list = stderr_lines if is_stderr else stdout_lines
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                buffer = ""
                 while True:
-                    line = await stream.readline()
-                    if not line:
+                    chunk = await stream.read(4096)
+                    if not chunk:
                         break
-                    text = line.decode("utf-8", errors="replace").rstrip("\n")
+                    buffer += decoder.decode(chunk, final=False)
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        text = line.rstrip("\r")
+                        lines_list.append(text)
+                        if stream_callback and text:
+                            prefix = "[stderr] " if is_stderr else ""
+                            stream_callback(f"{prefix}{text}\n")
+                buffer += decoder.decode(b"", final=True)
+                if buffer:
+                    text = buffer.rstrip("\r")
                     lines_list.append(text)
                     if stream_callback and text:
                         prefix = "[stderr] " if is_stderr else ""
@@ -273,18 +366,17 @@ class WSLDockerCleaner:
 
         except asyncio.TimeoutError:
             # Matar o processo travado para não deixar zumbis segurando recursos.
-            try:
-                process.kill()
-                await process.wait()
-            except Exception:
-                pass
+            await self._terminate_and_reap(process)
             msg = f"{t('cleanup.timeout', cmd=command)}\n"
             if stream_callback:
                 stream_callback(msg)
             else:
                 self.log(t("cleanup.timeout", cmd=command), "ERROR")
             return subprocess.CompletedProcess(command, -1, "", "Timeout")
-        except Exception as e:
+        except BaseException as e:
+            await self._terminate_and_reap(process)
+            if not isinstance(e, Exception):
+                raise
             msg = f"{t('cleanup.error_executing', error=str(e))}\n"
             if stream_callback:
                 stream_callback(msg)
@@ -292,23 +384,51 @@ class WSLDockerCleaner:
                 self.log(t("cleanup.error_executing", error=str(e)), "ERROR")
             return subprocess.CompletedProcess(command, -1, "", str(e))
 
+    def _cleanup_elevated_temp_files(self, ps_cmd: str) -> None:
+        lock = getattr(self, "_elevated_temp_paths_lock", None)
+        paths_map = getattr(self, "_elevated_temp_paths", None)
+        if paths_map is None:
+            return
+        if lock is not None:
+            with lock:
+                temp_paths = paths_map.pop(ps_cmd, ())
+        else:
+            temp_paths = paths_map.pop(ps_cmd, ())
+        for path in temp_paths:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     async def run_elevated_command_async(
         self, command: str, stream_callback: Optional[Callable[[str], None]] = None
     ) -> subprocess.CompletedProcess:
         """Executa comando elevated (admin/root)."""
+        if not IS_WINDOWS:
+            if stream_callback:
+                stream_callback(f"{t('cleanup.requesting_admin')}\n")
+            return await self.run_command_async(
+                ["sudo", "bash", "-c", command], shell=False, stream_callback=stream_callback
+            )
+
+        if self.is_admin():
+            return await self.run_command_async(
+                _powershell_encoded_command(command),
+                shell=True,
+                stream_callback=stream_callback,
+            )
+
         if stream_callback:
             stream_callback(f"{t('cleanup.requesting_admin')}\n")
 
-        if not IS_WINDOWS:
-            return await self.run_command_async(
-                f"sudo bash -c '{command}'", shell=True, stream_callback=stream_callback
-            )
-
         ps_cmd = self._build_windows_elevated_command(command)
-
-        return await self.run_command_async(
-            ps_cmd, shell=True, stream_callback=stream_callback
-        )
+        try:
+            return await self.run_command_async(
+                ps_cmd, shell=True, stream_callback=stream_callback
+            )
+        finally:
+            self._cleanup_elevated_temp_files(ps_cmd)
 
     def _build_windows_elevated_command(self, command: str) -> str:
         """Build a RunAs command that captures child stdout/stderr/exit code.
@@ -339,13 +459,14 @@ try {{
 [System.IO.File]::WriteAllText({_ps_single_quoted(code_path)}, [string]$code)
 exit $code
 """
+        encoded_child = base64.b64encode(child_script.encode("utf-16le")).decode("ascii")
         parent_script = f"""
 $outFile = {_ps_single_quoted(out_path)}
 $errFile = {_ps_single_quoted(err_path)}
 $codeFile = {_ps_single_quoted(code_path)}
-$childScript = {_ps_single_quoted(child_script)}
+$encodedChild = {_ps_single_quoted(encoded_child)}
 try {{
-    $proc = Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $childScript) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    $proc = Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encodedChild) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     $codeText = if (Test-Path $codeFile) {{ (Get-Content $codeFile -Raw -Encoding UTF8).Trim() }} else {{ "" }}
     $code = if ($codeText -match "^-?\\d+$") {{ [int]$codeText }} elseif ($null -ne $proc.ExitCode) {{ [int]$proc.ExitCode }} else {{ 1 }}
     if (Test-Path $outFile) {{
@@ -361,18 +482,33 @@ try {{
     Remove-Item $outFile, $errFile, $codeFile -Force -ErrorAction SilentlyContinue
 }}
 """
-        return _powershell_encoded_command(parent_script)
+        ps_cmd = _powershell_encoded_command(parent_script)
+        lock = getattr(self, "_elevated_temp_paths_lock", None)
+        paths_map = getattr(self, "_elevated_temp_paths", None)
+        if paths_map is not None:
+            if lock is not None:
+                with lock:
+                    paths_map[ps_cmd] = (out_path, err_path, code_path)
+            else:
+                paths_map[ps_cmd] = (out_path, err_path, code_path)
+        return ps_cmd
 
     def run_elevated_command(self, command: str) -> subprocess.CompletedProcess | None:
         """Versão sync para CLI."""
         if not IS_WINDOWS:
             self.log(t("cleanup.executing_elevated", cmd=command))
-            return self.run_command(f"sudo bash -c '{command}'")
+            return self.run_command(["sudo", "bash", "-c", command], shell=False)
+
+        if self.is_admin():
+            self.log(t("cleanup.executing_elevated", cmd=command))
+            return self.run_command(_powershell_encoded_command(command))
 
         ps_cmd = self._build_windows_elevated_command(command)
-
-        self.log(t("cleanup.executing_elevated", cmd=command))
-        return self.run_command(ps_cmd)
+        try:
+            self.log(t("cleanup.executing_elevated", cmd=command))
+            return self.run_command(ps_cmd)
+        finally:
+            self._cleanup_elevated_temp_files(ps_cmd)
 
     def is_docker_running(self):
         """Verifica se o Docker está rodando"""
@@ -406,14 +542,36 @@ try {{
             sys.exit(1)
 
         try:
-            python_exe = sys.executable
-            # Tenta usar argv[0] para preservar o script que foi invocado
-            script_path = (
-                os.path.abspath(sys.argv[0])
-                if len(sys.argv) > 0
-                else os.path.abspath(__file__)
-            )
-            params = f'"{script_path}"'
+            main_mod = sys.modules.get("__main__")
+            main_spec = getattr(main_mod, "__spec__", None)
+            if getattr(sys, "frozen", False):
+                target_exe = sys.executable
+                args = list(sys.argv[1:])
+            elif sys.argv and sys.argv[0].lower().endswith(".exe"):
+                target_exe = os.path.abspath(sys.argv[0])
+                args = list(sys.argv[1:])
+            elif (
+                sys.argv
+                and sys.argv[0]
+                and not sys.argv[0].lower().endswith(".py")
+                and os.path.exists(sys.argv[0] + ".exe")
+            ):
+                target_exe = os.path.abspath(sys.argv[0] + ".exe")
+                args = list(sys.argv[1:])
+            elif main_spec is not None and getattr(main_spec, "name", None):
+                module_name = main_spec.name.removesuffix(".__main__")
+                target_exe = sys.executable
+                args = ["-m", module_name, *sys.argv[1:]]
+            else:
+                script_path = (
+                    os.path.abspath(sys.argv[0])
+                    if len(sys.argv) > 0 and sys.argv[0]
+                    else os.path.abspath(__file__)
+                )
+                target_exe = sys.executable
+                args = [script_path, *sys.argv[1:]]
+
+            params = subprocess.list2cmdline(args) if args else ""
 
             self.console.print(
                 f"\n[yellow]{t('cleanup.requires_admin')}[/yellow]"
@@ -422,14 +580,16 @@ try {{
                 f"[yellow]{t('cleanup.requesting_elevation')}[/yellow]\n"
             )
 
-            ctypes.windll.shell32.ShellExecuteW(
+            ret = ctypes.windll.shell32.ShellExecuteW(
                 None,
                 "runas",
-                python_exe,
+                target_exe,
                 params,
-                None,
+                os.getcwd(),
                 1,  # SW_SHOW
             )
+            if ret <= 32:
+                raise OSError(f"ShellExecuteW failed with code {ret}")
 
             sys.exit(0)
 
@@ -566,10 +726,14 @@ try {{
         prune_only: str | None = None,
         steps: list[str] | tuple[str, ...] | None = None,
     ) -> tuple[str, ...] | None:
-        if prune_only and steps:
+        if prune_only and steps is not None:
             self.log(t("cleanup.invalid_step", step=f"{prune_only}, {steps}"), "ERROR")
             return None
-        selected = (prune_only,) if prune_only else tuple(steps or DEFAULT_DOCKER_CLEANUP_STEPS)
+        selected = (
+            (prune_only,)
+            if prune_only
+            else tuple(DEFAULT_DOCKER_CLEANUP_STEPS if steps is None else steps)
+        )
         invalid = [step for step in selected if step not in DOCKER_CLEANUP_COMMANDS]
         if invalid:
             self.log(t("cleanup.invalid_step", step=", ".join(invalid)), "ERROR")
@@ -698,7 +862,14 @@ try {{
         sparse_line = "sparseVhd=true"
 
         if os.path.exists(wslconfig_path):
-            content = Path(wslconfig_path).read_text(encoding="utf-8")
+            raw = Path(wslconfig_path).read_bytes()
+            if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                encoding = "utf-16"
+            elif raw.startswith(b"\xef\xbb\xbf"):
+                encoding = "utf-8-sig"
+            else:
+                encoding = "utf-8"
+            content = raw.decode(encoding)
             lines = content.splitlines()
         else:
             lines = []
@@ -879,12 +1050,15 @@ try {{
                 self.log(t("cleanup.fstrim_fallback_dd", distro=distro))
                 # dd fills free space with zeros so diskpart can reclaim it.
                 # ENOSPC (exit code 1) is expected — it means all free space was zeroed.
-                self.run_command(
-                    f'wsl -d "{distro}" -u root -- sh -c "dd if=/dev/zero of=/zero.tmp bs=1M conv=fdatasync 2>/dev/null; rm -f /zero.tmp; sync"',
+                dd_result = self.run_command(
+                    f'wsl -d "{distro}" -u root -- sh -c "command -v dd >/dev/null 2>&1 || exit 1; trap \'rm -f /zero.tmp\' EXIT INT TERM; dd if=/dev/zero of=/zero.tmp bs=1M conv=fdatasync 2>/dev/null; rm -f /zero.tmp; sync"',
                     capture_output=True,
                 )
-                self.log(t("cleanup.fstrim_dd_done", distro=distro))
-                any_success = True
+                if dd_result and dd_result.returncode == 0:
+                    self.log(t("cleanup.fstrim_dd_done", distro=distro))
+                    any_success = True
+                else:
+                    self.log(t("cleanup.fstrim_warning"), "WARNING")
         return any_success
 
     async def _fstrim_wsl_distros_async(
@@ -923,21 +1097,30 @@ try {{
                     stream_callback(f"{t('cleanup.fstrim_fallback_dd', distro=distro)}\n")
                 # dd fills free space with zeros so diskpart can reclaim it.
                 # ENOSPC (exit code 1) is expected — it means all free space was zeroed.
-                await self.run_command_async(
-                    f'wsl -d "{distro}" -u root -- sh -c "dd if=/dev/zero of=/zero.tmp bs=1M conv=fdatasync 2>/dev/null; rm -f /zero.tmp; sync"',
+                dd_result = await self.run_command_async(
+                    f'wsl -d "{distro}" -u root -- sh -c "command -v dd >/dev/null 2>&1 || exit 1; trap \'rm -f /zero.tmp\' EXIT INT TERM; dd if=/dev/zero of=/zero.tmp bs=1M conv=fdatasync 2>/dev/null; rm -f /zero.tmp; sync"',
                     shell=True, stream_callback=stream_callback,
                 )
-                if stream_callback:
-                    stream_callback(f"{t('cleanup.fstrim_dd_done', distro=distro)}\n")
-                any_success = True
+                if dd_result and dd_result.returncode == 0:
+                    if stream_callback:
+                        stream_callback(f"{t('cleanup.fstrim_dd_done', distro=distro)}\n")
+                    any_success = True
+                elif stream_callback:
+                    stream_callback(f"{t('cleanup.fstrim_warning')}\n")
         return any_success
+
+    def _unique_backup_path(self, vhdx_path: str) -> str:
+        candidate = vhdx_path + ".bak"
+        if not os.path.exists(candidate):
+            return candidate
+        return f"{vhdx_path}.{uuid.uuid4().hex[:8]}.bak"
 
     def _recreate_vhdx(self, vhdx_path: str) -> bool:
         """Recreate Docker VHDX by renaming old and letting Docker Desktop create fresh one.
 
-        Last-resort fallback when diskpart/Optimize-VHD cannot shrink effectively.
+        Last-resort destructive fallback; only invoked when explicitly opted in.
         """
-        backup_path = vhdx_path + ".bak"
+        backup_path = self._unique_backup_path(vhdx_path)
         try:
             size_before_gb = os.path.getsize(vhdx_path) / (1024**3)
             self.log(t("cleanup.recreate_vhdx_start", path=vhdx_path, size=f"{size_before_gb:.2f}"))
@@ -958,7 +1141,7 @@ try {{
                 self.total_space_saved += max(0, saved_gb)
                 self.log(t("cleanup.recreate_vhdx_done", size=f"{size_after_gb:.2f}", saved=f"{saved_gb:.2f}"))
                 try:
-                    os.remove(backup_path)
+                    Path(backup_path).unlink(missing_ok=True)
                     self.log(t("cleanup.recreate_vhdx_backup_deleted"))
                 except Exception:
                     self.log(t("cleanup.recreate_vhdx_backup_manual", path=backup_path), "WARNING")
@@ -972,6 +1155,57 @@ try {{
             if os.path.exists(backup_path) and not os.path.exists(vhdx_path):
                 try:
                     os.rename(backup_path, vhdx_path)
+                except Exception:
+                    pass
+            return False
+
+    async def _recreate_vhdx_async(
+        self, vhdx_path: str, stream_callback: Optional[Callable[[str], None]] = None
+    ) -> bool:
+        """Non-blocking async version of _recreate_vhdx."""
+        def _emit(msg: str, level: str = "INFO") -> None:
+            if stream_callback:
+                stream_callback(f"{msg}\n")
+            else:
+                self.log(msg, level)
+
+        backup_path = await asyncio.to_thread(self._unique_backup_path, vhdx_path)
+        try:
+            size_before_gb = (await asyncio.to_thread(os.path.getsize, vhdx_path)) / (1024**3)
+            _emit(t("cleanup.recreate_vhdx_start", path=vhdx_path, size=f"{size_before_gb:.2f}"))
+            await self.run_command_async("wsl --shutdown", shell=True, stream_callback=stream_callback)
+            await asyncio.sleep(5)
+            await asyncio.to_thread(os.rename, vhdx_path, backup_path)
+            _emit(t("cleanup.recreate_vhdx_renamed", path=backup_path))
+            docker_path = r"C:\Program Files\Docker\Docker\Docker Desktop.exe"
+            if await asyncio.to_thread(os.path.exists, docker_path):
+                await asyncio.to_thread(subprocess.Popen, [docker_path], shell=False)
+                for _ in range(12):
+                    await asyncio.sleep(5)
+                    if await asyncio.to_thread(os.path.exists, vhdx_path):
+                        break
+            if await asyncio.to_thread(os.path.exists, vhdx_path):
+                size_after_gb = (await asyncio.to_thread(os.path.getsize, vhdx_path)) / (1024**3)
+                saved_gb = size_before_gb - size_after_gb
+                self.total_space_saved += max(0, saved_gb)
+                _emit(t("cleanup.recreate_vhdx_done", size=f"{size_after_gb:.2f}", saved=f"{saved_gb:.2f}"))
+                try:
+                    await asyncio.to_thread(Path(backup_path).unlink, missing_ok=True)
+                    _emit(t("cleanup.recreate_vhdx_backup_deleted"))
+                except Exception:
+                    _emit(t("cleanup.recreate_vhdx_backup_manual", path=backup_path), "WARNING")
+                return True
+            _emit(t("cleanup.recreate_vhdx_failed"), "ERROR")
+            await asyncio.to_thread(os.rename, backup_path, vhdx_path)
+            return False
+        except Exception as e:
+            _emit(t("cleanup.recreate_vhdx_error", error=str(e)), "ERROR")
+            if (
+                await asyncio.to_thread(os.path.exists, backup_path)
+                and not await asyncio.to_thread(os.path.exists, vhdx_path)
+            ):
+                try:
+                    await asyncio.to_thread(os.rename, backup_path, vhdx_path)
                 except Exception:
                     pass
             return False
@@ -1048,7 +1282,7 @@ try {{
             self.log(t("cleanup.sparse_manage_warning", error=self._result_error_message(result)), "WARNING")
         return True
 
-    def compact_vhdx_files(self):
+    def compact_vhdx_files(self, allow_destructive_recreate: bool = False):
         if not IS_WINDOWS:
             self.log(t("cleanup.vhdx_windows_only"), "INFO")
             return True
@@ -1079,190 +1313,193 @@ try {{
         self.run_command("wsl --shutdown", capture_output=True)
         time.sleep(5)
 
-        success = False
-        
+        processed = 0
+        any_failed = False
+
         for vhdx_path in vhdx_paths:
-            if os.path.exists(vhdx_path):
-                size_before = os.path.getsize(vhdx_path)
-                size_before_gb = size_before / (1024**3)
-                self.log(t("cleanup.compacting_file", path=vhdx_path, size=f"{size_before_gb:.2f}"))
-                
-                if not self._wait_for_vhdx_unlock(vhdx_path, timeout=90):
-                    self.log(f"Timeout waiting for lock release: {vhdx_path}. O arquivo pode estar sendo usado por outro processo. Pulando compactação.", "ERROR")
-                    self._record_vhdx_compaction(
-                        "unlock_vhdx",
-                        False,
-                        skipped=True,
-                        message=f"Timeout waiting for lock release: {vhdx_path}",
-                    )
-                    continue
-                
-                # Diskpart approach
-                diskpart_script_path = _temp_file_path("_compact_vhdx.txt")
-                diskpart_script = self._diskpart_script(vhdx_path)
-                
-                try:
-                    with open(diskpart_script_path, "w", encoding="utf-8") as f:
-                        f.write(diskpart_script)
-                    
-                    cmd = f'& "{self._diskpart_exe()}" /s "{diskpart_script_path}"'
-                    result = self.run_elevated_command(cmd)
-                    
-                    if result and result.returncode == 0:
-                        time.sleep(2)
-                        if os.path.exists(vhdx_path):
-                            size_after = os.path.getsize(vhdx_path)
-                            size_after_gb = size_after / (1024**3)
-                            space_saved = (size_before - size_after) / (1024**3)
-                            self.total_space_saved += max(0, space_saved)
-                            savings_pct = (space_saved / size_before_gb * 100) if size_before_gb > 0 else 0
-                            self.log(
-                                t("cleanup.compact_done", size=f"{size_after_gb:.2f}", saved=f"{space_saved:.2f}")
-                            )
-                            self._record_vhdx_compaction(
-                                "diskpart",
-                                True,
-                                command=cmd,
-                                result=result,
-                                message=vhdx_path,
-                            )
-                            # Phase 3: If compaction saved less than 10%, try VHDX recreation
-                            if savings_pct < 10 and size_before_gb > 2:
-                                self.log(t("cleanup.compact_insufficient", pct=f"{savings_pct:.1f}"))
-                                self._recreate_vhdx(vhdx_path)
-                            success = True
-                        else:
-                            self.log(t("cleanup.file_not_found_after", path=vhdx_path), "ERROR")
-                            self._record_vhdx_compaction(
-                                "diskpart",
-                                False,
-                                command=cmd,
-                                result=result,
-                                message=t("cleanup.file_not_found_after", path=vhdx_path),
-                            )
+            if not os.path.exists(vhdx_path):
+                any_failed = True
+                continue
+
+            processed += 1
+            size_before = os.path.getsize(vhdx_path)
+            size_before_gb = size_before / (1024**3)
+            self.log(t("cleanup.compacting_file", path=vhdx_path, size=f"{size_before_gb:.2f}"))
+
+            if not self._wait_for_vhdx_unlock(vhdx_path, timeout=90):
+                self.log(f"Timeout waiting for lock release: {vhdx_path}. O arquivo pode estar sendo usado por outro processo. Pulando compactação.", "ERROR")
+                self._record_vhdx_compaction(
+                    "unlock_vhdx",
+                    False,
+                    skipped=True,
+                    message=f"Timeout waiting for lock release: {vhdx_path}",
+                )
+                any_failed = True
+                continue
+
+            # Diskpart approach
+            diskpart_script_path = _temp_file_path("_compact_vhdx.txt")
+            diskpart_script = self._diskpart_script(vhdx_path)
+
+            try:
+                with open(diskpart_script_path, "w", encoding="utf-8") as f:
+                    f.write(diskpart_script)
+
+                cmd = f'& "{self._diskpart_exe()}" /s "{diskpart_script_path}"'
+                result = self.run_elevated_command(cmd)
+
+                if result and result.returncode == 0:
+                    time.sleep(2)
+                    if os.path.exists(vhdx_path):
+                        size_after = os.path.getsize(vhdx_path)
+                        size_after_gb = size_after / (1024**3)
+                        space_saved = (size_before - size_after) / (1024**3)
+                        self.total_space_saved += max(0, space_saved)
+                        savings_pct = (space_saved / size_before_gb * 100) if size_before_gb > 0 else 0
+                        self.log(
+                            t("cleanup.compact_done", size=f"{size_after_gb:.2f}", saved=f"{space_saved:.2f}")
+                        )
+                        self._record_vhdx_compaction(
+                            "diskpart",
+                            True,
+                            command=cmd,
+                            result=result,
+                            message=vhdx_path,
+                        )
+                        if allow_destructive_recreate and savings_pct < 10 and size_before_gb > 2:
+                            self.log(t("cleanup.compact_insufficient", pct=f"{savings_pct:.1f}"))
+                            if not self._recreate_vhdx(vhdx_path):
+                                any_failed = True
                     else:
-                        error_msg = self._result_error_message(result)
-                        self.log(t("cleanup.diskpart_failed", error=error_msg), "WARNING")
+                        self.log(t("cleanup.file_not_found_after", path=vhdx_path), "ERROR")
                         self._record_vhdx_compaction(
                             "diskpart",
                             False,
                             command=cmd,
                             result=result,
-                            message=error_msg,
+                            message=t("cleanup.file_not_found_after", path=vhdx_path),
                         )
+                        any_failed = True
+                else:
+                    error_msg = self._result_error_message(result)
+                    self.log(t("cleanup.diskpart_failed", error=error_msg), "WARNING")
+                    self._record_vhdx_compaction(
+                        "diskpart",
+                        False,
+                        command=cmd,
+                        result=result,
+                        message=error_msg,
+                    )
 
-                        if not self._is_optimize_vhd_available():
-                            self.log(t("cleanup.optimize_vhd_unavailable"), "ERROR")
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                False,
-                                skipped=True,
-                                message=t("cleanup.optimize_vhd_unavailable"),
-                            )
-                            continue
-                        
-                        ps_command = f"Optimize-VHD -Path {_ps_single_quoted(vhdx_path)} -Mode Full"
-                        result2 = self.run_elevated_command(ps_command)
-                        if result2 and result2.returncode == 0:
-                            time.sleep(2)
-                            size_after = os.path.getsize(vhdx_path)
-                            size_after_gb = size_after / (1024**3)
-                            space_saved = (size_before - size_after) / (1024**3)
-                            self.total_space_saved += max(0, space_saved)
-                            self.log(
-                                t("cleanup.compact_done", size=f"{size_after_gb:.2f}", saved=f"{space_saved:.2f}")
-                            )
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                True,
-                                command=ps_command,
-                                result=result2,
-                                message=vhdx_path,
-                            )
-                            success = True
-                        else:
-                            err2 = self._result_error_message(result2)
-                            self.log(t("cleanup.compact_error", path=vhdx_path) + f" - {err2}", "ERROR")
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                False,
-                                command=ps_command,
-                                result=result2,
-                                message=err2,
-                            )
-                finally:
-                    if os.path.exists(diskpart_script_path):
-                        try:
-                            os.remove(diskpart_script_path)
-                        except Exception:
-                            pass
-        return success
+                    if not self._is_optimize_vhd_available():
+                        self.log(t("cleanup.optimize_vhd_unavailable"), "ERROR")
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            False,
+                            skipped=True,
+                            message=t("cleanup.optimize_vhd_unavailable"),
+                        )
+                        any_failed = True
+                        continue
 
-    def cleanup_temp_files(self):
-        self.log(t("cleanup.cleaning_temp"))
+                    ps_command = f"Optimize-VHD -Path {_ps_single_quoted(vhdx_path)} -Mode Full"
+                    result2 = self.run_elevated_command(ps_command)
+                    if result2 and result2.returncode == 0 and os.path.exists(vhdx_path):
+                        time.sleep(2)
+                        size_after = os.path.getsize(vhdx_path)
+                        size_after_gb = size_after / (1024**3)
+                        space_saved = (size_before - size_after) / (1024**3)
+                        self.total_space_saved += max(0, space_saved)
+                        self.log(
+                            t("cleanup.compact_done", size=f"{size_after_gb:.2f}", saved=f"{space_saved:.2f}")
+                        )
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            True,
+                            command=ps_command,
+                            result=result2,
+                            message=vhdx_path,
+                        )
+                    else:
+                        err2 = self._result_error_message(result2)
+                        self.log(t("cleanup.compact_error", path=vhdx_path) + f" - {err2}", "ERROR")
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            False,
+                            command=ps_command,
+                            result=result2,
+                            message=err2,
+                        )
+                        any_failed = True
+            finally:
+                if os.path.exists(diskpart_script_path):
+                    try:
+                        os.remove(diskpart_script_path)
+                    except Exception:
+                        pass
+        return bool(processed) and not any_failed
+
+    def _get_temp_paths(self) -> list[str]:
         if IS_WINDOWS:
-            temp_paths = [
+            return [
                 os.path.expandvars(r"%TEMP%"),
                 os.path.expandvars(r"%LOCALAPPDATA%\Temp"),
                 os.path.expandvars(r"%LOCALAPPDATA%\Docker\log"),
                 r"C:\Windows\Temp",
             ]
-        else:
-            import tempfile
-            temp_paths = [
-                tempfile.gettempdir(),
-                os.path.expanduser("~/.docker"),
-                "/var/tmp",
-            ]
-            # Docker logs on Linux/macOS
-            docker_log = "/var/lib/docker/containers"
-            if os.path.exists(docker_log):
-                temp_paths.append(docker_log)
+        return [
+            tempfile.gettempdir(),
+            "/var/tmp",
+        ]
+
+    def _clean_temp_directory(self, temp_path: str) -> tuple[int, int, str | None]:
+        files_deleted = 0
+        bytes_deleted = 0
+        try:
+            for root, dirs, files in os.walk(temp_path, topdown=False):
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    try:
+                        file_size = os.path.getsize(file_path)
+                        os.remove(file_path)
+                        files_deleted += 1
+                        bytes_deleted += file_size
+                    except (PermissionError, OSError):
+                        pass
+
+                for dir_name in dirs:
+                    dir_path = os.path.join(root, dir_name)
+                    try:
+                        os.rmdir(dir_path)
+                    except (PermissionError, OSError):
+                        pass
+            return files_deleted, bytes_deleted, None
+        except Exception as e:
+            return files_deleted, bytes_deleted, str(e)
+
+    def cleanup_temp_files(self):
+        self.log(t("cleanup.cleaning_temp"))
+        temp_paths = self._get_temp_paths()
 
         total_files_deleted = 0
         total_bytes_deleted = 0
+        had_error = False
 
         for temp_path in temp_paths:
             if os.path.exists(temp_path):
                 self.log(t("cleanup.cleaning_path", path=temp_path))
-                files_deleted = 0
-                bytes_deleted = 0
-
-                try:
-                    # Walk through all files in the temp directory
-                    for root, dirs, files in os.walk(temp_path, topdown=False):
-                        # Delete files
-                        for file in files:
-                            file_path = os.path.join(root, file)
-                            try:
-                                file_size = os.path.getsize(file_path)
-                                os.remove(file_path)
-                                files_deleted += 1
-                                bytes_deleted += file_size
-                            except (PermissionError, OSError):
-                                # Skip files that are in use or protected
-                                pass
-
-                        # Try to remove empty directories
-                        for dir_name in dirs:
-                            dir_path = os.path.join(root, dir_name)
-                            try:
-                                os.rmdir(dir_path)
-                            except (PermissionError, OSError):
-                                # Skip directories that are in use or not empty
-                                pass
-
+                files_deleted, bytes_deleted, err = self._clean_temp_directory(temp_path)
+                if err is not None:
+                    had_error = True
+                    self.log(t("cleanup.error_cleaning", path=temp_path, error=err), "ERROR")
+                else:
                     if files_deleted > 0:
                         bytes_mb = bytes_deleted / (1024 * 1024)
                         self.log(
                             t("cleanup.files_removed", count=files_deleted, path=temp_path, size=f"{bytes_mb:.2f}")
                         )
-
                     total_files_deleted += files_deleted
                     total_bytes_deleted += bytes_deleted
-
-                except Exception as e:
-                    self.log(t("cleanup.error_cleaning", path=temp_path, error=str(e)), "ERROR")
 
         if total_files_deleted > 0:
             total_mb = total_bytes_deleted / (1024 * 1024)
@@ -1270,7 +1507,7 @@ try {{
                 t("cleanup.total_cleaned", count=total_files_deleted, size=f"{total_mb:.2f}")
             )
 
-        return True
+        return not had_error
 
     def cleanup_recycle_bin(self):
         """Esvazia a lixeira."""
@@ -1336,67 +1573,31 @@ try {{
         if stream_callback:
             stream_callback(f"{t('cleanup.cleaning_temp')}\n")
 
-        if IS_WINDOWS:
-            temp_paths = [
-                os.path.expandvars(r"%TEMP%"),
-                os.path.expandvars(r"%LOCALAPPDATA%\Temp"),
-                os.path.expandvars(r"%LOCALAPPDATA%\Docker\log"),
-                r"C:\Windows\Temp",
-            ]
-        else:
-            import tempfile
-            temp_paths = [
-                tempfile.gettempdir(),
-                os.path.expanduser("~/.docker"),
-                "/var/tmp",
-            ]
-
+        temp_paths = self._get_temp_paths()
         total_deleted = 0
         total_bytes = 0
+        had_error = False
 
         for temp_path in temp_paths:
-            if os.path.exists(temp_path):
+            if await asyncio.to_thread(os.path.exists, temp_path):
                 if stream_callback:
                     stream_callback(f"{t('cleanup.cleaning_path', path=temp_path)}\n")
 
-                files_deleted = 0
-                bytes_deleted = 0
-
-                try:
-                    # Walk through all files in the temp directory
-                    for root, dirs, files in os.walk(temp_path, topdown=False):
-                        # Delete files
-                        for file in files:
-                            file_path = os.path.join(root, file)
-                            try:
-                                file_size = os.path.getsize(file_path)
-                                os.remove(file_path)
-                                files_deleted += 1
-                                bytes_deleted += file_size
-                            except (PermissionError, OSError):
-                                # Skip files that are in use or protected
-                                pass
-
-                        # Try to remove empty directories
-                        for dir_name in dirs:
-                            dir_path = os.path.join(root, dir_name)
-                            try:
-                                os.rmdir(dir_path)
-                            except (PermissionError, OSError):
-                                pass
-
+                files_deleted, bytes_deleted, err = await asyncio.to_thread(
+                    self._clean_temp_directory, temp_path
+                )
+                if err is not None:
+                    had_error = True
+                    if stream_callback:
+                        stream_callback(f"{t('cleanup.error_cleaning', path=temp_path, error=err)}\n")
+                else:
                     if files_deleted > 0 and stream_callback:
                         bytes_mb = bytes_deleted / (1024 * 1024)
                         stream_callback(
                             f"{t('cleanup.files_removed_short', count=files_deleted, size=f'{bytes_mb:.2f}')}\n"
                         )
-
                     total_deleted += files_deleted
                     total_bytes += bytes_deleted
-
-                except Exception as e:
-                    if stream_callback:
-                        stream_callback(f"{t('cleanup.error_cleaning', path=temp_path, error=str(e))}\n")
 
         if stream_callback and total_deleted > 0:
             total_mb = total_bytes / (1024 * 1024)
@@ -1404,7 +1605,7 @@ try {{
                 f"{t('cleanup.total_cleaned', count=total_deleted, size=f'{total_mb:.2f}')}\n"
             )
 
-        return total_deleted > 0
+        return not had_error
 
     # ========== MÉTODOS ASYNC COM STREAMING ==========
 
@@ -1567,7 +1768,9 @@ try {{
         return True
 
     async def compact_vhdx_files_async(
-        self, stream_callback: Optional[Callable[[str], None]] = None
+        self,
+        stream_callback: Optional[Callable[[str], None]] = None,
+        allow_destructive_recreate: bool = False,
     ):
         """Versão async de compact_vhdx_files com streaming."""
         if not IS_WINDOWS:
@@ -1603,144 +1806,153 @@ try {{
         await self.run_command_async("wsl --shutdown", shell=True)
         await asyncio.sleep(5)
 
-        success = False
+        processed = 0
+        any_failed = False
         for vhdx_path in vhdx_paths:
-            if os.path.exists(vhdx_path):
-                size_before = os.path.getsize(vhdx_path)
-                size_before_gb = size_before / (1024**3)
+            if not await asyncio.to_thread(os.path.exists, vhdx_path):
+                any_failed = True
+                continue
 
+            processed += 1
+            size_before = await asyncio.to_thread(os.path.getsize, vhdx_path)
+            size_before_gb = size_before / (1024**3)
+
+            if stream_callback:
+                stream_callback(
+                    f"{t('cleanup.compacting_file', path=vhdx_path, size=f'{size_before_gb:.2f}')}\n"
+                )
+
+            unlocked = await self._wait_for_vhdx_unlock_async(vhdx_path, timeout=90)
+            if not unlocked:
                 if stream_callback:
-                    stream_callback(
-                        f"{t('cleanup.compacting_file', path=vhdx_path, size=f'{size_before_gb:.2f}')}\n"
-                    )
-                
-                unlocked = await self._wait_for_vhdx_unlock_async(vhdx_path, timeout=90)
-                if not unlocked:
-                    if stream_callback:
-                        stream_callback(f"[ERROR] Timeout waiting for lock release: {vhdx_path}. O arquivo pode estar sendo usado. Pulando.\n")
-                    self._record_vhdx_compaction(
-                        "unlock_vhdx",
-                        False,
-                        skipped=True,
-                        message=f"Timeout waiting for lock release: {vhdx_path}",
-                    )
-                    continue
+                    stream_callback(f"[ERROR] Timeout waiting for lock release: {vhdx_path}. O arquivo pode estar sendo usado. Pulando.\n")
+                self._record_vhdx_compaction(
+                    "unlock_vhdx",
+                    False,
+                    skipped=True,
+                    message=f"Timeout waiting for lock release: {vhdx_path}",
+                )
+                any_failed = True
+                continue
 
-                diskpart_script_path = _temp_file_path("_compact_vhdx_async.txt")
-                diskpart_script = self._diskpart_script(vhdx_path)
-                
-                try:
-                    with open(diskpart_script_path, "w", encoding="utf-8") as f:
-                        f.write(diskpart_script)
-                    
-                    cmd = f'& "{self._diskpart_exe()}" /s "{diskpart_script_path}"'
-                    result = await self.run_elevated_command_async(
-                        cmd, stream_callback=stream_callback
-                    )
-                    
-                    if result and result.returncode == 0:
-                        await asyncio.sleep(2)
-                        if os.path.exists(vhdx_path):
-                            size_after = os.path.getsize(vhdx_path)
-                            size_after_gb = size_after / (1024**3)
-                            space_saved = (size_before - size_after) / (1024**3)
-                            self.total_space_saved += max(0, space_saved)
-                            savings_pct = (space_saved / size_before_gb * 100) if size_before_gb > 0 else 0
+            diskpart_script_path = _temp_file_path("_compact_vhdx_async.txt")
+            diskpart_script = self._diskpart_script(vhdx_path)
 
-                            if stream_callback:
-                                stream_callback(
-                                    f"{t('cleanup.compact_done', size=f'{size_after_gb:.2f}', saved=f'{space_saved:.2f}')}\n"
-                                )
-                            self._record_vhdx_compaction(
-                                "diskpart",
-                                True,
-                                command=cmd,
-                                result=result,
-                                message=vhdx_path,
-                            )
-                            # Phase 3: If compaction saved less than 10%, try VHDX recreation
-                            if savings_pct < 10 and size_before_gb > 2:
-                                if stream_callback:
-                                    stream_callback(f"{t('cleanup.compact_insufficient', pct=f'{savings_pct:.1f}')}\n")
-                                self._recreate_vhdx(vhdx_path)
-                            success = True
-                        else:
-                            if stream_callback:
-                                stream_callback(
-                                    f"{t('cleanup.file_not_found_after', path=vhdx_path)}\n"
-                                )
-                            self._record_vhdx_compaction(
-                                "diskpart",
-                                False,
-                                command=cmd,
-                                result=result,
-                                message=t("cleanup.file_not_found_after", path=vhdx_path),
-                            )
-                    else:
-                        error_msg = self._result_error_message(result)
+            try:
+                with open(diskpart_script_path, "w", encoding="utf-8") as f:
+                    f.write(diskpart_script)
+
+                cmd = f'& "{self._diskpart_exe()}" /s "{diskpart_script_path}"'
+                result = await self.run_elevated_command_async(
+                    cmd, stream_callback=stream_callback
+                )
+
+                if result and result.returncode == 0:
+                    await asyncio.sleep(2)
+                    if await asyncio.to_thread(os.path.exists, vhdx_path):
+                        size_after = await asyncio.to_thread(os.path.getsize, vhdx_path)
+                        size_after_gb = size_after / (1024**3)
+                        space_saved = (size_before - size_after) / (1024**3)
+                        self.total_space_saved += max(0, space_saved)
+                        savings_pct = (space_saved / size_before_gb * 100) if size_before_gb > 0 else 0
+
                         if stream_callback:
-                            stream_callback(f"{t('cleanup.diskpart_failed', error=error_msg)}\n")
+                            stream_callback(
+                                f"{t('cleanup.compact_done', size=f'{size_after_gb:.2f}', saved=f'{space_saved:.2f}')}\n"
+                            )
+                        self._record_vhdx_compaction(
+                            "diskpart",
+                            True,
+                            command=cmd,
+                            result=result,
+                            message=vhdx_path,
+                        )
+                        if allow_destructive_recreate and savings_pct < 10 and size_before_gb > 2:
+                            if stream_callback:
+                                stream_callback(f"{t('cleanup.compact_insufficient', pct=f'{savings_pct:.1f}')}\n")
+                            if not await self._recreate_vhdx_async(
+                                vhdx_path, stream_callback=stream_callback
+                            ):
+                                any_failed = True
+                    else:
+                        if stream_callback:
+                            stream_callback(
+                                f"{t('cleanup.file_not_found_after', path=vhdx_path)}\n"
+                            )
                         self._record_vhdx_compaction(
                             "diskpart",
                             False,
                             command=cmd,
                             result=result,
-                            message=error_msg,
+                            message=t("cleanup.file_not_found_after", path=vhdx_path),
                         )
-                        if not self._is_optimize_vhd_available():
-                            if stream_callback:
-                                stream_callback(f"{t('cleanup.optimize_vhd_unavailable')}\n")
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                False,
-                                skipped=True,
-                                message=t("cleanup.optimize_vhd_unavailable"),
-                            )
-                            continue
-                            
-                        ps_command = f"Optimize-VHD -Path {_ps_single_quoted(vhdx_path)} -Mode Full"
-                        result2 = await self.run_elevated_command_async(
-                            ps_command, stream_callback=stream_callback
+                        any_failed = True
+                else:
+                    error_msg = self._result_error_message(result)
+                    if stream_callback:
+                        stream_callback(f"{t('cleanup.diskpart_failed', error=error_msg)}\n")
+                    self._record_vhdx_compaction(
+                        "diskpart",
+                        False,
+                        command=cmd,
+                        result=result,
+                        message=error_msg,
+                    )
+                    if not self._is_optimize_vhd_available():
+                        if stream_callback:
+                            stream_callback(f"{t('cleanup.optimize_vhd_unavailable')}\n")
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            False,
+                            skipped=True,
+                            message=t("cleanup.optimize_vhd_unavailable"),
                         )
+                        any_failed = True
+                        continue
 
-                        if result2 and result2.returncode == 0:
-                            await asyncio.sleep(2)
-                            size_after = os.path.getsize(vhdx_path)
-                            size_after_gb = size_after / (1024**3)
-                            space_saved = (size_before - size_after) / (1024**3)
-                            self.total_space_saved += max(0, space_saved)
+                    ps_command = f"Optimize-VHD -Path {_ps_single_quoted(vhdx_path)} -Mode Full"
+                    result2 = await self.run_elevated_command_async(
+                        ps_command, stream_callback=stream_callback
+                    )
 
-                            if stream_callback:
-                                stream_callback(
-                                    f"{t('cleanup.compact_done', size=f'{size_after_gb:.2f}', saved=f'{space_saved:.2f}')}\n"
-                                )
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                True,
-                                command=ps_command,
-                                result=result2,
-                                message=vhdx_path,
+                    if result2 and result2.returncode == 0 and await asyncio.to_thread(os.path.exists, vhdx_path):
+                        await asyncio.sleep(2)
+                        size_after = await asyncio.to_thread(os.path.getsize, vhdx_path)
+                        size_after_gb = size_after / (1024**3)
+                        space_saved = (size_before - size_after) / (1024**3)
+                        self.total_space_saved += max(0, space_saved)
+
+                        if stream_callback:
+                            stream_callback(
+                                f"{t('cleanup.compact_done', size=f'{size_after_gb:.2f}', saved=f'{space_saved:.2f}')}\n"
                             )
-                            success = True
-                        else:
-                            err2 = self._result_error_message(result2)
-                            if stream_callback:
-                                stream_callback(f"{t('cleanup.compact_error', path=vhdx_path)} - {err2}\n")
-                            self._record_vhdx_compaction(
-                                "optimize_vhd",
-                                False,
-                                command=ps_command,
-                                result=result2,
-                                message=err2,
-                            )
-                finally:
-                    if os.path.exists(diskpart_script_path):
-                        try:
-                            os.remove(diskpart_script_path)
-                        except Exception:
-                            pass
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            True,
+                            command=ps_command,
+                            result=result2,
+                            message=vhdx_path,
+                        )
+                    else:
+                        err2 = self._result_error_message(result2)
+                        if stream_callback:
+                            stream_callback(f"{t('cleanup.compact_error', path=vhdx_path)} - {err2}\n")
+                        self._record_vhdx_compaction(
+                            "optimize_vhd",
+                            False,
+                            command=ps_command,
+                            result=result2,
+                            message=err2,
+                        )
+                        any_failed = True
+            finally:
+                if os.path.exists(diskpart_script_path):
+                    try:
+                        os.remove(diskpart_script_path)
+                    except Exception:
+                        pass
 
-        return success
+        return bool(processed) and not any_failed
 
     def generate_report(self):
         self.log(t("cleanup.final_report"))
@@ -1923,23 +2135,27 @@ try {{
 def main():
     console = Console()
     console.print(Panel(f"[bold blue]{t('cleanup.cleaner_title')}[/bold blue]", expand=False))
-    cleaner = WSLDockerCleaner()
-    if not cleaner.is_admin():
-        cleaner.run_as_admin()
-        return
-    cleaner.display_initial_info()
-    success = cleaner.run_full_cleanup_with_progress()
-    if success:
-        console.print(
-            f"\n[bold green]{t('cleanup.cleanup_done')}[/bold green] {t('cleanup.restart_docker')}"
-        )
-        console.print(f"[bold]{t('cleanup.press_any_key')}[/bold]")
-        input()
-    else:
-        console.print(
-            f"\n[bold red]{t('cleanup.errors_occurred')}[/bold red]"
-        )
-        sys.exit(1)
+    with WSLDockerCleaner() as cleaner:
+        if not cleaner.is_admin():
+            cleaner.run_as_admin()
+            return
+        cleaner.display_initial_info()
+        success = cleaner.run_full_cleanup_with_progress()
+        if success:
+            console.print(
+                f"\n[bold green]{t('cleanup.cleanup_done')}[/bold green] {t('cleanup.restart_docker')}"
+            )
+            console.print(f"[bold]{t('cleanup.press_any_key')}[/bold]")
+            if sys.stdin and sys.stdin.isatty():
+                try:
+                    input()
+                except EOFError:
+                    pass
+        else:
+            console.print(
+                f"\n[bold red]{t('cleanup.errors_occurred')}[/bold red]"
+            )
+            sys.exit(1)
 
 
 if __name__ == "__main__":

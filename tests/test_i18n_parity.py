@@ -44,3 +44,38 @@ def test_i18n_placeholder_parity() -> None:
         assert _field_names(pt[key]) == _field_names(en[key]), (
             f"Placeholder mismatch for {key}: pt={pt[key]!r} en={en[key]!r}"
         )
+
+
+def test_i18n_locale_normalization_and_safe_format(monkeypatch, tmp_path) -> None:
+    import i18n
+
+    assert i18n._normalize_locale("English_United States.1252") == "en"
+    assert i18n._normalize_locale("Portuguese_Brazil.1252") == "pt"
+    assert i18n._normalize_locale("pt-BR.UTF-8") == "pt"
+    assert i18n._normalize_locale("en-US") == "en"
+
+    monkeypatch.setattr(i18n, "_PREFS_FILE", tmp_path / "missing_lang.json")
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("English_United States", "1252"))
+    assert i18n._detect_system_language() == "en"
+
+    i18n.init("pt")
+    # Missing/bad kwargs or ValueError format specifier must not crash t()
+    raw = i18n.t("stalker.speed_subtitle", down="bad", up=10, min=80)
+    assert isinstance(raw, str) and raw
+    assert i18n.t("dashboard.gateway") == "Gateway ({ip})"
+
+
+def test_unsupported_system_language_falls_back_to_english(monkeypatch):
+    import i18n
+
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("Spanish_Spain", "1252"))
+    assert i18n._detect_system_language() == "en"
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("de_DE", "UTF-8"))
+    assert i18n._detect_system_language() == "en"
+    # Sem idioma detectável (ex.: Termux sem LANG) continua no idioma original.
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: (None, None))
+    assert i18n._detect_system_language() == "pt"
+    monkeypatch.setattr(i18n.locale, "getlocale", lambda: ("C", None))
+    assert i18n._detect_system_language() == "pt"

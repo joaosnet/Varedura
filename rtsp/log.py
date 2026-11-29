@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,14 @@ from typing import Any
 ARQUIVO_LOG = Path(__file__).resolve().parents[1] / "logs" / "rtsp.log"
 
 _configurado = False
+_config_lock = threading.Lock()
 
-_RTSP_URL_RE = re.compile(r"""(?i)\brtsps?://[^\s<>"'{}]+""")
+_CAMERA_URL_RE = re.compile(
+    r"""(?i)\b(?:rtsps?|icsee|netip|xm|p2p|sofia|onvifs?)://[^\s<>"'{}]+"""
+)
+_HTTP_AUTH_URL_RE = re.compile(
+    r"""(?i)\b(https?)://[^\s/@<>"'{}]+(?::[^\s@/<>"'{}]*)?@"""
+)
 _SECRET_FIELD_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|senha|token)=([^&\s,;]+)"
 )
@@ -26,21 +33,23 @@ _BASIC_AUTH_RE = re.compile(r"(?i)(authorization:\s*basic\s+)[A-Za-z0-9+/=]+")
 def redact_sensitive(value: Any) -> str:
     """Remove credenciais de texto destinado a logs ou respostas públicas.
 
-    A URL RTSP inteira é opaca: nem userinfo, host/IP, caminho ou query chegam
-    ao handler. Campos de senha e cabeçalhos Basic Auth também são removidos.
+    URLs de câmera (RTSP/iCSee/NetIP/P2P/ONVIF) ficam opacas: nem userinfo,
+    host/IP, caminho ou query chegam ao handler. Credenciais em URLs HTTP(S),
+    campos de senha e cabeçalhos Basic Auth também são removidos.
     """
     text = str(value)
 
-    def replace_rtsp(match: re.Match[str]) -> str:
+    def replace_camera_url(match: re.Match[str]) -> str:
         raw = match.group(0)
         trailing = ""
         while raw and raw[-1] in ".,;:!?)]}":
             trailing = raw[-1] + trailing
             raw = raw[:-1]
-        scheme = "rtsps" if raw[:6].casefold() == "rtsps:" else "rtsp"
+        scheme = raw.split("://", 1)[0].lower()
         return f"{scheme}://<redacted>{trailing}"
 
-    text = _RTSP_URL_RE.sub(replace_rtsp, text)
+    text = _CAMERA_URL_RE.sub(replace_camera_url, text)
+    text = _HTTP_AUTH_URL_RE.sub(r"\1://<redacted>@", text)
     text = _SECRET_FIELD_RE.sub(r"\1=<redacted>", text)
     return _BASIC_AUTH_RE.sub(r"\1<redacted>", text)
 
@@ -78,33 +87,34 @@ class RedactingFormatter(logging.Formatter):
 def configurar(nivel: int = logging.DEBUG) -> Path:
     """Configura o logging raiz para gravar em arquivo. Idempotente."""
     global _configurado
-    if _configurado:
-        return ARQUIVO_LOG
+    with _config_lock:
+        if _configurado:
+            return ARQUIVO_LOG
 
-    try:
-        ARQUIVO_LOG.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = RotatingFileHandler(
-            ARQUIVO_LOG,
-            maxBytes=1_000_000,  # 1 MB por arquivo
-            backupCount=3,
-            encoding="utf-8",
-        )
-        handler.addFilter(RedactingFilter())
-        handler.setFormatter(
-            RedactingFormatter(
-                "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
+        try:
+            ARQUIVO_LOG.parent.mkdir(parents=True, exist_ok=True)
+            handler: logging.Handler = RotatingFileHandler(
+                ARQUIVO_LOG,
+                maxBytes=1_000_000,  # 1 MB por arquivo
+                backupCount=3,
+                encoding="utf-8",
             )
-        )
-    except OSError:
-        handler = logging.NullHandler()
-    raiz = logging.getLogger("rtsp")
-    raiz.setLevel(nivel)
-    raiz.addHandler(handler)
-    raiz.propagate = False
-    raiz.info("=== Sessão iniciada ===")
-    _configurado = True
-    return ARQUIVO_LOG
+            handler.addFilter(RedactingFilter())
+            handler.setFormatter(
+                RedactingFormatter(
+                    "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+            )
+        except OSError:
+            handler = logging.NullHandler()
+        raiz = logging.getLogger("rtsp")
+        raiz.setLevel(nivel)
+        raiz.addHandler(handler)
+        raiz.propagate = False
+        raiz.info("=== Sessão iniciada ===")
+        _configurado = True
+        return ARQUIVO_LOG
 
 
 def obter_logger(nome: str) -> logging.Logger:

@@ -146,3 +146,109 @@ def test_stream_processor_pipeline():
     assert summary["camera_id"] == "cam_garage"
     assert summary["rules_count"] == 1
     assert "heatmap" in summary
+
+
+def test_detector_1to1_greedy_tracking_no_duplicate_track_ids():
+    from varedura.ai_vision.detector import YOLONanoDetector
+
+    detector = YOLONanoDetector(use_onnx=False)
+    prev = Detection(class_id=0, class_name="person", confidence=0.9, bbox=(0.1, 0.1, 0.5, 0.5))
+    detector._assign_tracking_ids([prev])
+    assert prev.track_id == 1
+
+    # Two detections both overlap prev (> 0.25 IoU) in the next frame
+    d_best = Detection(class_id=0, class_name="person", confidence=0.9, bbox=(0.1, 0.1, 0.5, 0.5))
+    d_other = Detection(class_id=0, class_name="person", confidence=0.8, bbox=(0.15, 0.15, 0.55, 0.55))
+    assigned = detector._assign_tracking_ids([d_other, d_best])
+    assert d_best.track_id == 1
+    assert d_other.track_id == 2
+    assert len({d.track_id for d in assigned}) == 2
+
+
+def test_rules_handle_track_id_zero_explicitly():
+    from varedura.ai_vision.rules import LoiteringRule
+
+    polygon = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    zone = ZoneIntrusionRule(
+        rule_id="z0",
+        name="Z0",
+        polygon=polygon,
+        min_dwell_seconds=0.0,
+    )
+    loiter = LoiteringRule(rule_id="l0", name="L0", max_dwell_seconds=0.0)
+    det0 = Detection(class_id=0, class_name="person", confidence=0.9, bbox=(0.2, 0.2, 0.4, 0.4), track_id=0)
+
+    zone.evaluate("cam", [det0], {})
+    assert 0 in zone._zone_entry and -1 not in zone._zone_entry
+    loiter.evaluate("cam", [det0], {})
+    assert 0 in loiter._first_seen and -1 not in loiter._first_seen
+
+
+def test_stream_processor_monotonic_low_fps_and_listener_outside_lock(monkeypatch):
+    import varedura.ai_vision.stream_processor as sp
+
+    mono = {"t": 1.0}  # < frame_interval (5.0s)
+    monkeypatch.setattr(sp.time, "monotonic", lambda: mono["t"])
+
+    class DummyDetector:
+        def detect(self, frame_bytes):
+            return [
+                Detection(
+                    class_id=0,
+                    class_name="person",
+                    confidence=0.9,
+                    bbox=(0.2, 0.2, 0.4, 0.4),
+                    track_id=0,
+                )
+            ]
+
+    proc = AIStreamProcessor("cam1", detector=DummyDetector(), max_fps=0.2)
+    assert proc.frame_interval == 5.0
+    assert isinstance(proc._history, dict) and type(proc._history) is dict
+
+    proc.add_rule(
+        ZoneIntrusionRule(
+            rule_id="z",
+            name="Z",
+            polygon=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            min_dwell_seconds=0.0,
+        )
+    )
+    lock_held_in_listener = []
+
+    def listener(ev):
+        # Verify lock is NOT held when listener runs (RLock wouldn't block same thread,
+        # so check from another thread whether lock can be acquired!)
+        acquired = proc._lock.acquire(blocking=False)
+        lock_held_in_listener.append(not acquired)
+        if acquired:
+            proc._lock.release()
+
+    def thread_listener(ev):
+        import threading
+
+        res = []
+        t = threading.Thread(
+            target=lambda: (
+                res.append(proc._lock.acquire(blocking=False)),
+                proc._lock.release() if res[0] else None,
+            )
+        )
+        t.start()
+        t.join()
+        lock_held_in_listener.append(not res[0])
+
+    proc.add_event_listener(thread_listener)
+
+    # First frame at monotonic=1.0 (< 5.0) MUST NOT be throttled
+    dets, events = proc.process_frame(b"frame1")
+    assert len(dets) == 1 and len(events) == 1
+    assert lock_held_in_listener == [False]
+
+    # Second frame at monotonic=3.0 (< 1.0 + 5.0) IS throttled
+    mono["t"] = 3.0
+    dets2, events2 = proc.process_frame(b"frame2")
+    assert len(dets2) == 1 and events2 == []
+
+    # Accessing missing key on plain dict does not pollute _history with empty list
+    assert 999 not in proc._history

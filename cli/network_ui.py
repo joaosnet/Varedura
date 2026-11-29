@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from textual import on
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -308,3 +314,235 @@ class RepairConfirmationScreen(ModalScreen[bool]):
             self.dismiss(True)
         elif event.button.id == "repair-cancel":
             self.dismiss(False)
+
+
+class TicketScreen(ModalScreen[dict | None]):
+    """Registra um chamado na operadora (canal, protocolo e motivo)."""
+
+    CSS = """
+    TicketScreen { align: center middle; }
+    #ticket-form {
+        width: 76;
+        max-width: 100%;
+        height: auto;
+        max-height: 90%;
+        border: round $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #ticket-form Input, #ticket-form Select { margin-bottom: 1; }
+    #ticket-actions { height: auto; }
+    #ticket-actions Button { width: auto; margin-right: 1; }
+    """
+
+    def __init__(self, *, channel: str = "whatsapp", reason: str = "") -> None:
+        super().__init__()
+        self._channel = channel
+        self._reason = reason
+
+    def compose(self) -> ComposeResult:
+        from monitor.tickets import CHANNELS
+
+        with Vertical(id="ticket-form"):
+            yield Label(t("contract.ticket_title"), classes="section-title")
+            yield Label(t("contract.ticket_channel"))
+            yield Select(
+                [(t(f"contract.channel_{name}"), name) for name in CHANNELS],
+                value=self._channel if self._channel in CHANNELS else "other",
+                allow_blank=False,
+                id="ticket-channel",
+            )
+            yield Label(t("contract.ticket_protocol"))
+            yield Input(placeholder=t("contract.ticket_protocol_hint"), id="ticket-protocol")
+            yield Label(t("contract.ticket_reason"))
+            yield Input(value=self._reason, id="ticket-reason")
+            with Horizontal(id="ticket-actions"):
+                yield Button(t("contract.ticket_save"), id="ticket-save", variant="primary")
+                yield Button(t("network.targets_cancel"), id="ticket-cancel")
+
+    @on(Button.Pressed)
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ticket-cancel":
+            self.dismiss(None)
+        elif event.button.id == "ticket-save":
+            channel = self.query_one("#ticket-channel", Select).value
+            self.dismiss(
+                {
+                    "channel": channel if isinstance(channel, str) else "other",
+                    "protocol": self.query_one("#ticket-protocol", Input).value.strip(),
+                    "reason": self.query_one("#ticket-reason", Input).value.strip(),
+                }
+            )
+
+
+class ExportDestinationScreen(ModalScreen[Path | None]):
+    """Modal para escolher e validar a pasta de destino ao exportar o laudo PDF."""
+
+    CSS = """
+    ExportDestinationScreen { align: center middle; }
+    #export-dialog {
+        width: 78;
+        max-width: 95%;
+        height: auto;
+        max-height: 85%;
+        border: round $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+    #export-hint {
+        color: $text-muted;
+        margin-bottom: 1;
+    }
+    #export-folder-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #export-dir-input {
+        width: 1fr;
+    }
+    #export-browse {
+        width: auto;
+        margin-left: 1;
+    }
+    #export-message {
+        height: auto;
+        min-height: 1;
+        margin-bottom: 1;
+        color: $text-muted;
+    }
+    #export-actions {
+        height: auto;
+    }
+    #export-actions Button {
+        width: auto;
+        margin-right: 1;
+    }
+    """
+
+    def __init__(self, initial_dir: str | Path | None = None) -> None:
+        super().__init__()
+        if initial_dir is not None and str(initial_dir).strip():
+            self._initial_dir = str(initial_dir).strip()
+        else:
+            from cli.ui_shared import load_export_dir_pref
+
+            saved = load_export_dir_pref()
+            self._initial_dir = saved or str(Path.home() / "Documents" / "Varedura")
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="export-dialog"):
+            yield Label(t("export_dialog.title"), classes="section-title")
+            yield Static(t("export_dialog.hint"), id="export-hint")
+            yield Label(t("export_dialog.folder_label"))
+            with Horizontal(id="export-folder-row"):
+                yield Input(value=self._initial_dir, id="export-dir-input")
+                yield Button(t("export_dialog.btn_browse"), id="export-browse")
+            yield Static("", id="export-message")
+            with Horizontal(id="export-actions"):
+                yield Button(
+                    t("export_dialog.btn_export"),
+                    id="export-confirm",
+                    variant="primary",
+                )
+                yield Button(t("network.targets_cancel"), id="export-cancel")
+
+    def _set_message(self, message: str, *, error: bool = False) -> None:
+        widget = self.query_one("#export-message", Static)
+        widget.update(message)
+        widget.set_class(error, "ping-bad")
+
+    @staticmethod
+    def _existing_ancestor(candidate: Path) -> Path:
+        current = candidate
+        while not current.exists() and current != current.parent:
+            current = current.parent
+        return current if current.exists() else Path.home()
+
+    @work(thread=True, exclusive=True, group="export-browse")
+    def _browse_folder_worker(self, start_dir: str) -> None:
+        resolved = self._existing_ancestor(Path(start_dir).expanduser())
+        script = (
+            "import sys, tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); "
+            "p = filedialog.askdirectory(initialdir=sys.argv[1], title=sys.argv[2]); "
+            "r.destroy(); print(p or '')"
+        )
+        kwargs: dict = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "errors": "replace",
+            "timeout": 120,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        selected = ""
+        failed = False
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, str(resolved), t("export_dialog.browse_title")],
+                **kwargs,
+            )
+            if proc.returncode == 0:
+                selected = proc.stdout.strip()
+            else:
+                failed = True
+        except (OSError, subprocess.SubprocessError):
+            failed = True
+        self.app.call_from_thread(self._finish_browse, selected, failed)
+
+    def _finish_browse(self, selected: str, failed: bool) -> None:
+        try:
+            self.query_one("#export-browse", Button).disabled = False
+        except Exception:
+            pass
+        if selected:
+            try:
+                self.query_one("#export-dir-input", Input).value = selected
+                self._set_message("")
+            except Exception:
+                pass
+        elif failed:
+            self._set_message(t("export_dialog.browse_failed"), error=True)
+
+    @staticmethod
+    def _validate_writable_dir(raw_path: str) -> Path | None:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return None
+        target = Path(cleaned).expanduser()
+        try:
+            if target.exists() and not target.is_dir():
+                return None
+            target.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=target, prefix=".varedura_write_test_", delete=True
+            ):
+                pass
+            return target
+        except OSError:
+            return None
+
+    def _confirm(self) -> None:
+        raw = self.query_one("#export-dir-input", Input).value
+        target = self._validate_writable_dir(raw)
+        if target is None:
+            self._set_message(t("export_dialog.invalid_dir"), error=True)
+            return
+        self.dismiss(target)
+
+    @on(Button.Pressed)
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "export-cancel":
+            self.dismiss(None)
+        elif event.button.id == "export-confirm":
+            self._confirm()
+        elif event.button.id == "export-browse":
+            event.button.disabled = True
+            current = self.query_one("#export-dir-input", Input).value.strip() or self._initial_dir
+            self._browse_folder_worker(current)
+
+    @on(Input.Submitted, "#export-dir-input")
+    def on_dir_submitted(self) -> None:
+        self._confirm()
+

@@ -104,7 +104,7 @@ fi
 
 echo "==> [2/4] Instalando dependencias pure-Python..."
 python3 -m pip install --upgrade \
-    textual rich requests speedtest-cli reportlab pypdf2 truststore idna setuptools
+    textual rich requests speedtest-cli reportlab pypdf truststore idna setuptools
 
 echo "==> [3/4] Instalando Varedura em modo editavel ($REPO_DIR)..."
 python3 -m pip install --no-build-isolation --no-deps -e "$REPO_DIR"

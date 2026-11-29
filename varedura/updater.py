@@ -13,10 +13,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 DEFAULT_COOLDOWN_SECONDS = 6 * 3600
@@ -24,7 +26,8 @@ _INITIAL_HOME = Path.home()
 TOKEN_FILE = _INITIAL_HOME / ".varedura_gh_token"
 CRON_MARKER = "# VAREDURA-AUTO-UPDATE"
 
-_URL_CREDENTIALS_RE = re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@")
+_URL_CREDENTIALS_RE = re.compile(r"(https?://)[^\s/@]+@")
+_PREFS_LOCK = threading.Lock()
 
 
 @dataclass
@@ -121,25 +124,31 @@ def _run_git_authenticated(
         if token:
             if os.name == "nt":
                 suffix = ".bat"
-                script_body = (
-                    "@echo off\r\n"
-                    'echo %~1 | findstr /B /I "Username" >nul\r\n'
-                    "if %errorlevel%==0 (echo x-access-token) else (echo %_VAREDURA_ASKPASS_SECRET%)\r\n"
+                py_exe = sys.executable.replace('"', "")
+                py_code = (
+                    "import os, sys; "
+                    "p = sys.argv[1].lower() if len(sys.argv) > 1 else ''; "
+                    "print('x-access-token' if p.startswith('username') "
+                    "else os.environ.get('_VAREDURA_ASKPASS_SECRET', ''))"
                 )
+                script_body = f'@echo off\r\n"{py_exe}" -c "{py_code}" %*\r\n'
             else:
                 suffix = ".sh"
                 script_body = (
-                    "#!/bin/sh\n"
-                    'case "$1" in\n'
-                    '  Username*) printf "%s\\n" "x-access-token" ;;\n'
-                    '  *) printf "%s\\n" "$_VAREDURA_ASKPASS_SECRET" ;;\n'
-                    "esac\n"
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "prompt = sys.argv[1].lower() if len(sys.argv) > 1 else ''\n"
+                    "if prompt.startswith('username'):\n"
+                    "    print('x-access-token')\n"
+                    "else:\n"
+                    "    print(os.environ.get('_VAREDURA_ASKPASS_SECRET', ''))\n"
                 )
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=suffix,
                 delete=False,
                 encoding="utf-8",
+                newline="",
             ) as tmp:
                 tmp.write(script_body)
                 script_path = Path(tmp.name)
@@ -189,34 +198,53 @@ def _run_git_authenticated(
 
 def _read_last_check() -> float | None:
     prefs_path = _prefs_file_path()
-    try:
-        if not prefs_path.is_file():
-            return None
-        data = json.loads(prefs_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("git_last_check") is not None:
-            return float(data["git_last_check"])
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        pass
+    with _PREFS_LOCK:
+        try:
+            if not prefs_path.is_file():
+                return None
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("git_last_check") is not None:
+                return float(data["git_last_check"])
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
     return None
 
 
 def _write_last_check(timestamp: float | None = None) -> None:
     prefs_path = _prefs_file_path()
-    data: dict = {}
-    try:
-        if prefs_path.is_file():
-            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        data = {}
+    with _PREFS_LOCK:
+        data: dict = {}
+        try:
+            if prefs_path.is_file():
+                raw = prefs_path.read_text(encoding="utf-8")
+                if raw.strip():
+                    loaded = json.loads(raw)
+                    if not isinstance(loaded, dict):
+                        return
+                    data = loaded
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            # Refuse to overwrite non-empty unreadable or corrupt prefs silently.
+            return
 
-    data["git_last_check"] = time.time() if timestamp is None else float(timestamp)
-    try:
-        prefs_path.parent.mkdir(parents=True, exist_ok=True)
-        prefs_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+        data["git_last_check"] = time.time() if timestamp is None else float(timestamp)
+        tmp_path: Path | None = None
+        try:
+            prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=prefs_path.name + ".",
+                suffix=".tmp",
+                dir=str(prefs_path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+            os.replace(tmp_path, prefs_path)
+        except OSError:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def get_repo_status(repo_dir: Path | None = None) -> dict:
@@ -494,8 +522,12 @@ def set_cron_update_enabled(
 
     kept = [line for line in lines if CRON_MARKER not in line]
     if enabled:
-        updater_bin = shutil.which("varedura-update") or f"{sys.executable} -m varedura.updater"
-        kept.append(f"{schedule} {updater_bin} >/dev/null 2>&1 {CRON_MARKER}")
+        updater_bin = shutil.which("varedura-update")
+        if updater_bin:
+            updater_cmd = f"{shlex.quote(updater_bin)} --force"
+        else:
+            updater_cmd = f"{shlex.quote(sys.executable)} -m varedura.updater --force"
+        kept.append(f"{schedule} {updater_cmd} >/dev/null 2>&1 {CRON_MARKER}")
 
     payload = "\n".join(kept).rstrip("\n")
     if payload:

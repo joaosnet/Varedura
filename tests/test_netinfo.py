@@ -1,6 +1,8 @@
 """Tests for monitor.netinfo default-gateway detection (subprocess mocked)."""
 
 from monitor import netinfo
+from monitor.netinfo import detect_active_network as REAL_DETECT_ACTIVE_NETWORK
+from monitor.netinfo import list_network_adapters as REAL_LIST_NETWORK_ADAPTERS
 
 # `route print -4 0.0.0.0` output with two valid default routes (metrics 35 and
 # 25) plus a malformed gateway row that must be ignored.
@@ -115,3 +117,68 @@ def test_detect_default_gateway_returns_none_on_total_failure(monkeypatch):
     monkeypatch.setattr(netinfo.platform, "system", lambda: "Linux")
     _patch_run(monkeypatch, {})  # every command yields empty output
     assert netinfo.detect_default_gateway() is None
+
+
+def test_route_adapter_decides_wired_or_wifi_on_windows(monkeypatch):
+    from monitor.plan_profiles import NetworkKind
+
+    assert netinfo.parse_route_adapter("1000000000|802.3\n") == ("ethernet", 1000.0)
+    assert netinfo.parse_route_adapter("260000000|Native 802.11") == ("wifi", 260.0)
+    assert netinfo.parse_route_adapter("lixo") == ("", 0.0)
+
+    monkeypatch.setattr(netinfo.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(netinfo, "detect_default_gateway", lambda: "192.168.0.1")
+    outputs = {"netsh": "", "powershell": "260000000|Native 802.11\n"}
+    monkeypatch.setattr(netinfo, "_run", lambda cmd: outputs.get(cmd[0], ""))
+
+    # Windows 11 esconde o SSID sem permissão de localização: ainda é Wi-Fi.
+    hidden = REAL_DETECT_ACTIVE_NETWORK()
+    assert (hidden.kind, hidden.ssid, hidden.link_mbps) == (NetworkKind.WIFI, "", 260.0)
+
+    # Cabo e Wi-Fi ligados juntos: vale o adaptador da rota padrão.
+    outputs["netsh"] = "    State : connected\n    SSID : Casa\n"
+    outputs["powershell"] = "100000000|802.3\n"
+    wired = REAL_DETECT_ACTIVE_NETWORK()
+    assert (wired.kind, wired.ssid, wired.link_mbps) == (NetworkKind.ETHERNET, "", 100.0)
+
+    # Sem PowerShell, mantém o comportamento antigo (SSID ou gateway).
+    outputs["powershell"] = ""
+    assert REAL_DETECT_ACTIVE_NETWORK().kind is NetworkKind.WIFI
+
+
+def test_adapters_report_current_and_supported_link(monkeypatch):
+    listing = (
+        "R|Wi-Fi\n"
+        "A|Wi-Fi|Realtek 8821CE Wireless LAN 802.11ac PCI-E NIC|Up|260000000|Native 802.11|\n"
+        "A|Ethernet|Realtek PCIe GbE Family Controller|Not Present|0|802.3|"
+        "Auto;10 Mbps Half Duplex;100 Mbps Full Duplex;1.0 Gbps Full Duplex\n"
+        "A|Bluetooth|BT PAN|Disconnected|3000000|BlueTooth|\n"
+    )
+    drivers = "Tipos de rádio com suporte : 802.11n 802.11g 802.11b 802.11ac 802.11n 802.11a"
+    monkeypatch.setattr(netinfo.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        netinfo, "_run", lambda cmd: listing if cmd[0] == "powershell" else drivers
+    )
+    wifi, cable = REAL_LIST_NETWORK_ADAPTERS()
+    assert (wifi.medium, wifi.active, wifi.connected, wifi.link_mbps) == (
+        "wifi", True, True, 260.0,
+    )
+    assert wifi.standards[0] == "802.11ac" and wifi.max_mbps == 0.0
+    assert (cable.medium, cable.active, cable.connected, cable.link_mbps, cable.max_mbps) == (
+        "ethernet", False, False, 0.0, 1000.0,
+    )
+
+    from monitor.contract_view import adapter_rows
+
+    first, second = adapter_rows([cable, wifi], 500)
+    assert first.active and first.status == "warn"  # em uso vem primeiro
+    assert "260 Mbps" in first.text and "Wi-Fi 5 (802.11ac)" in first.text
+    assert "500 Mbps" in first.text
+    assert second.status == "info" and "1000 Mbps" in second.text
+    # Cabo de 100 Mbps num plano de 500: o adaptador não comporta.
+    slow = netinfo.AdapterInfo("eth0", "", "ethernet", True, 100.0, 100.0, (), True)
+    assert adapter_rows([slow], 500)[0].status == "warn"
+    assert adapter_rows([], 500) == ()
+
+    monkeypatch.setattr(netinfo, "_run", lambda cmd: 1 / 0)
+    assert REAL_LIST_NETWORK_ADAPTERS() == []

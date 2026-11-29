@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import datetime
 from pathlib import Path
+import sys
 import threading
-import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -40,6 +40,7 @@ from textual.widgets.option_list import Option
 from cli.richlog import DailyLogWriter
 from cli.textual_cameras import CAMERAS_CSS, CamerasMixin
 from cli.layout import NARROW, columns_for, layout_tier
+from cli.textual_contract import CONTRACT_CSS, ContractMixin
 from cli.textual_plans import PLANS_CSS, PlansMixin
 from cli.theme import THEMES, theme_name
 from cli.textual_termux import TERMUX_CSS, TermuxMixin
@@ -58,12 +59,14 @@ from cli.ui_shared import (
     format_duration,
     get_cleanup_steps,
     is_mcp_configured,
+    load_consumer_info,
     load_git_autoupdate_pref,
     load_network_config,
     run_cleanup_steps,
     save_cleanup_steps,
     load_dark_theme_pref,
     save_dark_theme_pref,
+    save_export_dir_pref,
     save_git_autoupdate_pref,
     save_network_config,
     selected_cleanup_keys,
@@ -172,7 +175,12 @@ class ShutdownScreen(ModalScreen):
 
 
 class VareduraTextualApp(
-    PlansMixin, TermuxKeysMixin, TermuxMixin, CamerasMixin, App[str | None]
+    ContractMixin,
+    PlansMixin,
+    TermuxKeysMixin,
+    TermuxMixin,
+    CamerasMixin,
+    App[str | None],
 ):
     """Main Textual TUI for Varedura."""
 
@@ -640,6 +648,7 @@ class VareduraTextualApp(
         + CAMERAS_CSS
         + TERMUX_CSS
         + PLANS_CSS
+        + CONTRACT_CSS
     )
 
     BINDINGS = [
@@ -707,14 +716,15 @@ class VareduraTextualApp(
         self._last_screenshot_path: Path | None = None
         self._last_export_path: Path | None = None
         self._export_poll_timer = None
+        self._auto_speed_timer = None
         self._storage_access_requested = False
-        self._primary_fail_streak: int = 0
-        self._outage_notified: bool = False
+        self._storage_access_lock = threading.Lock()
         self._last_outage_notif_ts: float = 0.0
         self._init_termux_keys_state()
         # Estado da aba Termux e aba Câmeras (RTSP), fundidas via mixins.
         self._init_termux_state()
         self._init_plans_state()
+        self._init_contract_state()
         for theme in THEMES:
             self.register_theme(theme)
         self.theme = theme_name(load_dark_theme_pref())
@@ -722,6 +732,7 @@ class VareduraTextualApp(
         self._shutting_down = False
         self._shutdown_screen = None
         self._hydrated_tabs = {"dashboard"}
+        self._hydrating_tabs: set[str] = set()
         self._onboarding_open = False
 
     def action_toggle_dark(self) -> None:
@@ -967,6 +978,8 @@ class VareduraTextualApp(
                             )
                         yield Label("", id="network-speed-summary", classes="hint-text")
                         yield DataTable(id="network-speed-table")
+                with TabPane(t("contract.tab"), id="net-contract-tab"):
+                    yield from self._compose_contract_tab()
                 with TabPane(t("textual.network_ports"), id="net-ports-tab"):
                     with Vertical():
                         yield Label(t("ports.waiting"), id="network-ports-summary")
@@ -1085,8 +1098,9 @@ class VareduraTextualApp(
     def _apply_mobile_layout(self, width: int) -> None:
         tier = layout_tier(width)
         narrow = tier == NARROW
+        main_screen = self.screen_stack[0] if self.screen_stack else self.screen
         try:
-            self.screen.set_class(termux_env.is_android(), "is-android")
+            main_screen.set_class(termux_env.is_android(), "is-android")
         except Exception:
             pass
         if self.sub_title in ("", t("menu.subtitle")):
@@ -1099,9 +1113,9 @@ class VareduraTextualApp(
             pass
         try:
             # ``mobile-narrow`` liga o modo compacto; ``bp-*`` expõe a faixa ao CSS.
-            self.screen.set_class(narrow, "mobile-narrow")
+            main_screen.set_class(narrow, "mobile-narrow")
             for name in ("narrow", "medium", "wide"):
-                self.screen.set_class(tier == name, f"bp-{name}")
+                main_screen.set_class(tier == name, f"bp-{name}")
         except Exception:
             pass
         try:
@@ -1132,14 +1146,18 @@ class VareduraTextualApp(
             self._run_git_autoupdate_bg()
         if termux_env.is_termux():
             self._termux_keys_start()
-        self.set_interval(60.0, self._auto_speed_tick)
+        if self._auto_speed_timer is None:
+            self._auto_speed_timer = self.set_interval(60.0, self._auto_speed_tick)
 
-    @work(thread=True, exclusive=False)
+    @work(thread=True, exclusive=True, group="git-update")
     def _run_git_autoupdate_bg(self) -> None:
         result = updater.update_repository(force=False)
-        self.call_from_thread(self._on_git_autoupdate_result, result)
+        status = updater.get_repo_status() if "termux" in self._hydrated_tabs else None
+        self.call_from_thread(self._on_git_autoupdate_result, result, status)
 
-    def _on_git_autoupdate_result(self, result) -> None:
+    def _on_git_autoupdate_result(
+        self, result, repo_status: dict | None = None
+    ) -> None:
         if result.status == "updated":
             self.notify(
                 t(
@@ -1152,18 +1170,18 @@ class VareduraTextualApp(
             self._write_dashboard_log(
                 f"[green]{t('updater.status_updated', count=result.commits_pulled)}[/]"
             )
-        if "termux" in self._hydrated_tabs:
+        if repo_status is not None and "termux" in self._hydrated_tabs:
             try:
-                self._apply_termux_git_status(updater.get_repo_status())
+                self._apply_termux_git_status(repo_status)
             except Exception:
                 pass
 
     async def _hydrate_tab(self, tab_id: str) -> None:
         """Compose an expensive tab only on its first activation."""
-        if tab_id in self._hydrated_tabs:
+        if tab_id in self._hydrated_tabs or tab_id in self._hydrating_tabs:
             return
         host = self.query_one(f"#{tab_id}-lazy-host", Vertical)
-        self._hydrated_tabs.add(tab_id)
+        self._hydrating_tabs.add(tab_id)
         try:
             await host.remove_children()
             composers = {
@@ -1175,15 +1193,28 @@ class VareduraTextualApp(
             }
             await host.mount_compose(composers[tab_id]())
             host.remove_class("lazy-pane")
+            self._hydrated_tabs.add(tab_id)
+            self._hydrating_tabs.discard(tab_id)
             # Nested TabbedContent mounts its own panes on the next refresh.
             self.call_after_refresh(self._finish_tab_hydration, tab_id)
         except Exception:
+            self._hydrating_tabs.discard(tab_id)
             self._hydrated_tabs.discard(tab_id)
             raise
 
+    def _apply_docker_responsive_layout(self, width: int) -> None:
+        cols = columns_for("step-grid", width)
+        for grid in self.query(".step-grid"):
+            grid.set_class(cols == 2, "cols-2")
+            grid.set_class(cols == 3, "cols-3")
+
     def _finish_tab_hydration(self, tab_id: str) -> None:
-        if tab_id == "network":
+        if tab_id == "docker":
+            self._apply_docker_responsive_layout(self.size.width)
+        elif tab_id == "network":
             self._setup_network_tables()
+            self._setup_contract_table()
+            self._refresh_contract_panel()
             self._render_target_cards()
             self._apply_network_responsive_layout(self.size.width)
             if (
@@ -1199,6 +1230,7 @@ class VareduraTextualApp(
             self._termux_on_mount()
         elif tab_id == "settings":
             self._refresh_target_selection_labels()
+            self._load_auto_speed_status_bg()
 
     def _network_status_snapshot(self) -> dict:
         """Cheap live snapshot of the network monitor for the dashboard."""
@@ -1243,9 +1275,9 @@ class VareduraTextualApp(
         loops = 0
         while not self._dash_stop.is_set():
             try:
-                self._dash_stats = get_system_network_stats()
+                stats = dict(get_system_network_stats() or {})
             except Exception:
-                self._dash_stats = {}
+                stats = {}
             try:
                 self._poll_plan_usage()
                 loops += 1
@@ -1272,46 +1304,54 @@ class VareduraTextualApp(
                     ).strip()
                     if gateway:
                         result = probe_ping(gateway, timeout_seconds=1.25)
-                        self._dash_stats["gateway_ms"] = (
+                        stats["gateway_ms"] = (
                             result.latency_ms
                             if result.status is PingStatus.SUCCESS
                             else None
                         )
                 except Exception:
                     pass
+            self._dash_stats = stats
             self._dash_stop.wait(timeout=3.0)
 
     @work(thread=True, exclusive=True)
     def _initialize_network_after_ready(self) -> None:
         """Resolve local-only state after the first frame, without persisting it."""
-        cfg = dict(self._network_config)
         detected = None
-        if not str(cfg.get("gateway_ip", "")).strip():
+        if not str(self._network_config.get("gateway_ip", "")).strip():
             from monitor.netinfo import detect_default_gateway
 
             detected = detect_default_gateway()
-            if detected:
-                cfg["gateway_ip"] = detected
+        active_network = None
         try:
             from monitor.netinfo import detect_active_network
 
-            self._active_network = detect_active_network()
+            active_network = detect_active_network()
         except Exception:
             pass
-        self.call_from_thread(self._finish_network_initialization, cfg, detected)
+        self.call_from_thread(
+            self._finish_network_initialization, detected, active_network
+        )
 
-    def _finish_network_initialization(self, cfg: dict, detected: str | None) -> None:
-        self._network_config = cfg
+    def _finish_network_initialization(
+        self, detected: str | None, active_network=None
+    ) -> None:
+        cfg = dict(self._network_config)
+        merged_gateway = False
+        if detected and not str(cfg.get("gateway_ip", "")).strip():
+            cfg["gateway_ip"] = detected
+            self._network_config = cfg
+            merged_gateway = True
+        if active_network is not None:
+            self._on_active_network(active_network)
         self._apply_network_config(cfg)
-        if detected:
+        if merged_gateway and detected:
             self._write_dashboard_log(t("settings.net_gateway_detected", ip=detected))
-        if "settings" in self._hydrated_tabs:
-            try:
-                self.query_one("#net-gateway", Input).value = str(
-                    cfg.get("gateway_ip", "")
-                )
-            except Exception:
-                pass
+            if "settings" in self._hydrated_tabs:
+                try:
+                    self.query_one("#net-gateway", Input).value = detected
+                except Exception:
+                    pass
 
     def _apply_network_config(self, cfg: dict) -> None:
         """Push the config dict onto the live stalker/speed singletons."""
@@ -1345,11 +1385,18 @@ class VareduraTextualApp(
         """
         if self._shutting_down:
             return
+        stalker_mod = sys.modules.get("monitor.stalker")
+        export_running = bool(
+            stalker_mod is not None and stalker_mod.is_export_running()
+        )
         if not (
             self.network_running
+            or self.cleanup_running
+            or self._auto_speed_running
             or self._players
             or self._speed_test_active
             or self._diagnostic_active
+            or export_running
         ):
             self.exit()
             return
@@ -1388,8 +1435,10 @@ class VareduraTextualApp(
         self._diagnostic_cancel.set()
         self._termux_keys_stop()
         try:
-            import sys
-
+            self._contract_flush_quality()
+        except Exception:
+            pass
+        try:
             usage_mod = sys.modules.get("monitor.data_usage")
             if usage_mod is not None:
                 usage_mod.get_usage_tracker().flush()
@@ -1408,6 +1457,14 @@ class VareduraTextualApp(
         stop_continuous_testing()
 
     def _sd_close_resources(self) -> None:
+        stalker_mod = sys.modules.get("monitor.stalker")
+        if stalker_mod is not None and stalker_mod.is_export_running():
+            wait_fn = getattr(stalker_mod, "wait_for_export", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(10.0)
+                except Exception:
+                    pass
         for proc in list(self._players):
             try:
                 if proc.poll() is None:
@@ -1419,6 +1476,10 @@ class VareduraTextualApp(
                 self._net_pool.shutdown(wait=False)
             except Exception:
                 pass
+
+    @work(thread=True, exclusive=False, group="open-file")
+    def _open_file_bg(self, path: str) -> None:
+        termux_env.open_file_or_url(path)
 
     def action_capture_screenshot(self) -> Path | None:
         """Capture native Textual SVG screenshot and companion text summary."""
@@ -1454,7 +1515,7 @@ class VareduraTextualApp(
             self.notify(t("screenshot.saved", path=str(svg_path)))
             self._write_dashboard_log(f"[green]{t('screenshot.saved', path=str(svg_path))}[/]")
             if termux_env.is_termux():
-                termux_env.open_file_or_url(str(svg_path))
+                self._open_file_bg(str(svg_path))
             return svg_path
         except Exception as exc:
             self.notify(t("screenshot.failed", error=str(exc)), severity="error")
@@ -1462,10 +1523,18 @@ class VareduraTextualApp(
 
     def action_toggle_keyboard_page(self) -> None:
         """Switch Termux extra-keys page via ~/.claro_suite/termux_page_switcher.py."""
+        self._toggle_keyboard_page_bg()
+
+    @work(thread=True, exclusive=True, group="termux-kbd-page")
+    def _toggle_keyboard_page_bg(self) -> None:
         ok, msg = termux_env.toggle_keyboard_page()
         if ok:
             # O alternador regrava a barra inteira: recoloca a tecla de teclado.
             self._termux_keys_reinstall()
+        self.call_from_thread(self._finish_toggle_keyboard_page, ok, msg)
+
+    def _finish_toggle_keyboard_page(self, ok: bool, msg: str) -> None:
+        if ok:
             self.notify(t("termux.kbd_switched"))
         else:
             self.notify(msg, severity="warning")
@@ -1481,11 +1550,12 @@ class VareduraTextualApp(
         if subtab_id:
             self.set_timer(0.05, lambda: self._activate_termux_subtab(subtab_id))
 
-    def action_rescan_ports(self) -> None:
+    async def action_rescan_ports(self) -> None:
         """Jump to the network ports view and force a fresh scan next tick."""
         tabs = self.query_one("#main-tabs", TabbedContent)
         if tabs.active != "network":
             tabs.active = "network"
+        await self._hydrate_tab("network")
         self.set_timer(0.05, self._activate_ports_subtab)
         # Start the monitor first if paused (it resets the flag), then request a
         # scan on the very next tick.
@@ -1544,10 +1614,7 @@ class VareduraTextualApp(
         self._cameras_on_resize(width)
         self._apply_network_responsive_layout(width)
         # Etapas de limpeza: nº de colunas conforme a largura disponível.
-        cols = columns_for("step-grid", width)
-        for grid in self.query(".step-grid"):
-            grid.set_class(cols == 2, "cols-2")
-            grid.set_class(cols == 3, "cols-3")
+        self._apply_docker_responsive_layout(width)
 
     def _apply_network_responsive_layout(self, width: int) -> None:
         """Reflow network controls and cards without assuming a terminal size."""
@@ -1580,8 +1647,10 @@ class VareduraTextualApp(
         self._diagnostic_cancel.set()
         self._termux_keys_stop()
         try:
-            import sys
-
+            self._contract_flush_quality()
+        except Exception:
+            pass
+        try:
             usage_mod = sys.modules.get("monitor.data_usage")
             if usage_mod is not None:
                 usage_mod.get_usage_tracker().flush()
@@ -1604,11 +1673,20 @@ class VareduraTextualApp(
         self._cameras_on_unmount()
         if self._dashboard_timer is not None:
             self._dashboard_timer.stop()
+            self._dashboard_timer = None
+        if self._auto_speed_timer is not None:
+            self._auto_speed_timer.stop()
+            self._auto_speed_timer = None
+        if self._export_poll_timer is not None:
+            self._export_poll_timer.stop()
+            self._export_poll_timer = None
 
     @on(Button.Pressed)
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if self._plans_handle_button(button_id):
+        if self._plans_handle_button(button_id) or self._contract_handle_button(
+            button_id
+        ):
             return
         if button_id == "dash-btn-network":
             self._switch_main_tab("network")
@@ -1666,7 +1744,7 @@ class VareduraTextualApp(
             # Camera tab buttons (network cards, scans, credentials, etc.).
             self._cameras_handle_button(button_id or "")
 
-    @work(thread=True, exclusive=False)
+    @work(thread=True, exclusive=True, group="git-update")
     def _manual_git_update(self) -> None:
         self.call_from_thread(self.notify, t("updater.status_checking"))
         result = updater.update_repository(force=True)
@@ -1877,9 +1955,11 @@ class VareduraTextualApp(
                 report.state in {NetworkState.ONLINE, NetworkState.ONLINE_MANAGED}
                 and bool(https_probe and https_probe.succeeded)
             )
-        self._show_repair_actions(report)
+        self.run_worker(
+            self._show_repair_actions(report), exclusive=True, group="repair-actions"
+        )
 
-    def _show_repair_actions(self, report) -> None:
+    async def _show_repair_actions(self, report) -> None:
         from monitor.network_repairs import list_repair_actions, list_repair_guidance
 
         actions = list_repair_actions(
@@ -1891,7 +1971,7 @@ class VareduraTextualApp(
             ),
         )
         container = self.query_one("#repair-actions", Grid)
-        container.remove_children()
+        await container.remove_children()
         self._repair_actions = {}
         buttons = []
         for index, action in enumerate(actions):
@@ -1902,7 +1982,7 @@ class VareduraTextualApp(
                 label = f"{label} ({action.blocked_reason})"
             buttons.append(Button(label, id=button_id, disabled=not action.eligible))
         if buttons:
-            container.mount(*buttons)
+            await container.mount(*buttons)
         guidance = list_repair_guidance(report)
         if guidance:
             self._network_log(f"[dim]{guidance[0].title}: {guidance[0].explanation}[/]")
@@ -1981,11 +2061,21 @@ class VareduraTextualApp(
             self._finish_network_diagnosis(result.post_report, None)
 
     def _detect_gateway(self) -> None:
+        self._detect_gateway_bg()
+
+    @work(thread=True, exclusive=True, group="detect-gateway")
+    def _detect_gateway_bg(self) -> None:
         from monitor.netinfo import detect_default_gateway
 
         detected = detect_default_gateway()
+        self.call_from_thread(self._finish_detect_gateway, detected)
+
+    def _finish_detect_gateway(self, detected: str | None) -> None:
         if detected:
-            self.query_one("#net-gateway", Input).value = detected
+            try:
+                self.query_one("#net-gateway", Input).value = detected
+            except Exception:
+                pass
             self.notify(t("settings.net_gateway_detected", ip=detected))
         else:
             self.notify(t("settings.net_gateway_not_found"), severity="warning")
@@ -1993,13 +2083,19 @@ class VareduraTextualApp(
     def _save_settings(self) -> None:
         git_auto = bool(self.query_one("#git-autoupdate-switch", Switch).value)
         selected_language = self.query_one("#language-select", Select).value
-        save_git_autoupdate_pref(git_auto)
-        if isinstance(selected_language, str):
-            set_language(selected_language)
         if not self._save_network_settings():
             return
+        save_git_autoupdate_pref(git_auto)
+        prev_language = get_language()
+        lang_changed = False
+        if isinstance(selected_language, str) and selected_language != prev_language:
+            set_language(selected_language)
+            lang_changed = True
+        self.sub_title = self._default_sub_title()
         self._refresh_status_renderables()
         self.notify(t("textual.settings_saved"))
+        if lang_changed:
+            self.notify(t("settings.lang_restart_hint"))
         self._write_dashboard_log(t("textual.settings_saved"))
 
     def _save_network_settings(self) -> bool:
@@ -2150,6 +2246,7 @@ class VareduraTextualApp(
             t("stalker.speed_download"),
             t("stalker.speed_upload"),
             t("stalker.speed_ping"),
+            t("network.speed_medium"),
         )
 
         ports_table = self.query_one("#network-ports-table", DataTable)
@@ -2407,10 +2504,11 @@ class VareduraTextualApp(
         self._network_tick = 0
         self._force_scan = False
         self._last_top_connections = []
-        self._primary_fail_streak = 0
         self._outage_notified = False
+        self._quality_aggregator = None
         self._health_streak_s = 0.0
-        self._network_stop.clear()
+        stop_event = threading.Event()
+        self._network_stop = stop_event
         self._network_run_generation += 1
         run_generation = self._network_run_generation
         self._set_network_running(True)
@@ -2433,12 +2531,16 @@ class VareduraTextualApp(
                     detector_generation,
                 )
             )
-        self._run_network_worker()
+        self._run_network_worker(stop_event, run_generation, self._net_pool)
 
     def _stop_network(self) -> None:
         self._network_run_generation += 1
         self._league_detector_generation += 1
         self._network_stop.set()
+        try:
+            self._contract_flush_quality()
+        except Exception:
+            pass
         scheduler, self._ping_scheduler = self._ping_scheduler, None
         if scheduler is not None:
             scheduler.stop(wait=False)
@@ -2516,11 +2618,14 @@ class VareduraTextualApp(
 
     def _set_network_running(self, running: bool) -> None:
         self.network_running = running
-        self.query_one("#network-start", Button).disabled = running
-        self.query_one("#network-stop", Button).disabled = not running
-        self.query_one("#network-status", Label).update(
-            t("textual.network_monitoring") if running else t("textual.network_idle")
-        )
+        try:
+            self.query_one("#network-start", Button).disabled = running
+            self.query_one("#network-stop", Button).disabled = not running
+            self.query_one("#network-status", Label).update(
+                t("textual.network_monitoring") if running else t("textual.network_idle")
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _ping_status_class(ms, threshold: int) -> str:
@@ -2533,7 +2638,12 @@ class VareduraTextualApp(
         return "ping-ok"
 
     @work(thread=True, exclusive=False)
-    def _run_network_worker(self) -> None:
+    def _run_network_worker(
+        self,
+        stop_event: threading.Event,
+        run_generation: int,
+        pool: ThreadPoolExecutor | None,
+    ) -> None:
         import monitor.stalker as stalker_mod
         from monitor.stalker import config as stalker_config
         from monitor.port_scanner import run_full_scan
@@ -2542,9 +2652,8 @@ class VareduraTextualApp(
             self._network_log, f"[dim]{t('stalker.monitoring_started')}[/]"
         )
 
-        pool = self._net_pool
         try:
-            while not self._network_stop.is_set():
+            while not stop_event.is_set():
                 f_procs = pool.submit(stalker_mod.get_top_network_hogs)
                 self._network_tick += 1
                 do_scan = (
@@ -2588,11 +2697,15 @@ class VareduraTextualApp(
                     scan_state,
                     speed_snapshot,
                 )
-                self._network_stop.wait(timeout=stalker_config.interval)
+                stop_event.wait(timeout=stalker_config.interval)
         finally:
             if pool is not None:
                 pool.shutdown(wait=False)
-            self.call_from_thread(self._set_network_running, False)
+            self.call_from_thread(self._on_network_worker_exit, run_generation)
+
+    def _on_network_worker_exit(self, run_generation: int) -> None:
+        if run_generation == self._network_run_generation and self.network_running:
+            self._set_network_running(False)
 
     @staticmethod
     def _future_result(future):
@@ -2673,40 +2786,15 @@ class VareduraTextualApp(
         ok = primary_ms is not None and primary_ms <= threshold
         if result.target_id == self._primary_target_id:
             self._health_streak_s = (self._health_streak_s + 1.0) if ok else 0.0
-            if termux_env.is_termux():
-                if (
-                    value is None
-                    and result.status
-                    not in {PingStatus.CANCELLED, PingStatus.ICMP_FILTERED}
-                ):
-                    self._primary_fail_streak += 1
-                    if self._primary_fail_streak >= 5 and not self._outage_notified:
-                        now = time.monotonic()
-                        if (
-                            self._last_outage_notif_ts <= 0.0
-                            or (now - self._last_outage_notif_ts) >= 300.0
-                        ):
-                            self._outage_notified = True
-                            self._last_outage_notif_ts = now
-                            termux_env.send_termux_notification(
-                                t("network.notif_outage_title"),
-                                t("network.notif_outage_body", target=target.label),
-                                notif_id="varedura-net",
-                                vibrate=True,
-                            )
-                elif value is not None:
-                    if self._outage_notified:
-                        self._outage_notified = False
-                        termux_env.send_termux_notification(
-                            t("network.notif_recovered_title"),
-                            t(
-                                "network.notif_recovered_body",
-                                target=target.label,
-                                ms=value,
-                            ),
-                            notif_id="varedura-net",
-                        )
-                    self._primary_fail_streak = 0
+            if result.status not in {PingStatus.CANCELLED, PingStatus.ICMP_FILTERED}:
+                gateway_result = self._target_latest.get("gateway")
+                self._contract_observe_ping(
+                    value,
+                    None
+                    if gateway_result is None
+                    else getattr(gateway_result, "latency_ms", None) is not None,
+                    target.label,
+                )
         streak_s = self._health_streak_s
         health = {
             "score": score,
@@ -2869,7 +2957,7 @@ class VareduraTextualApp(
             return None, 0.0
         min_down, min_up = anatel_minimums()
         best_down = 0.0
-        compliant = False
+        valid_samples: list[tuple[float, float]] = []
         for result in results.values():
             try:
                 down = float(result.download_mbps)
@@ -2877,7 +2965,17 @@ class VareduraTextualApp(
             except (ValueError, TypeError, AttributeError):
                 continue
             best_down = max(best_down, down)
-            if down >= min_down and up >= min_up:
+            valid_samples.append((down, up))
+        if min_down <= 0 and min_up <= 0:
+            return None, best_down
+        if not valid_samples:
+            return None, 0.0
+        compliant = False
+        for down, up in valid_samples:
+            down_ok = min_down <= 0 or down >= min_down
+            # Providers that do not measure upload report 0; ignore up == 0.
+            up_ok = min_up <= 0 or up <= 0 or up >= min_up
+            if down_ok and up_ok:
                 compliant = True
         return compliant, best_down
 
@@ -2926,26 +3024,35 @@ class VareduraTextualApp(
                     f"{progress:.0f} Mbps",
                     t("stalker.speed_downloading"),
                     "...",
+                    "",
                 )
             elif phase == "upload":
-                table.add_row(now_label, current, "ok", t("stalker.speed_uploading"), "...")
+                table.add_row(
+                    now_label, current, "ok", t("stalker.speed_uploading"), "...", ""
+                )
             else:
                 table.add_row(
-                    now_label, current, t("stalker.speed_connecting"), "...", "..."
+                    now_label, current, t("stalker.speed_connecting"), "...", "...", ""
                 )
 
         samples = self._speed_history_samples()
         for sample in samples[:40]:
+            # Medição que não vale para o contrato (ex.: Wi-Fi) fica sem veredito.
+            counted = self._speed_sample_counts(sample)
             down = Text(
                 f"{sample.down_mbps:.0f} Mbps",
-                style=""
+                style="dim"
+                if not counted
+                else ""
                 if min_down <= 0
                 else ("green" if sample.down_mbps >= min_down else "bold red"),
             )
             if sample.up_mbps > 0:
                 up = Text(
                     f"{sample.up_mbps:.0f} Mbps",
-                    style=""
+                    style="dim"
+                    if not counted
+                    else ""
                     if min_up <= 0
                     else ("green" if sample.up_mbps >= min_up else "bold red"),
                 )
@@ -2958,14 +3065,15 @@ class VareduraTextualApp(
                 down,
                 up,
                 ping,
+                self._speed_medium_label(sample),
             )
 
         if not samples and not snapshot.get("is_testing"):
             error = snapshot.get("last_error")
             if error:
-                table.add_row("-", "-", Text(str(error)[:24], style="red"), "-", "-")
+                table.add_row("-", "-", Text(str(error)[:24], style="red"), "-", "-", "")
             else:
-                table.add_row("...", "...", t("stalker.speed_waiting"), "...", "...")
+                table.add_row("...", "...", t("stalker.speed_waiting"), "...", "...", "")
         try:
             self.query_one("#network-speed-summary", Label).update(
                 self._speed_summary_text(samples)
@@ -3025,6 +3133,7 @@ class VareduraTextualApp(
             pass
         if result is not None:
             self._record_speed_result(result)  # antes de redesenhar o histórico
+            self._refresh_contract_panel()
         self._render_speed_table(snapshot)
         if result is not None:
             self._network_log(
@@ -3036,39 +3145,77 @@ class VareduraTextualApp(
 
     def _export_network_report(self) -> None:
         """Gera o laudo de conformidade (PDF) e o CSV de ping por destino."""
-        import monitor.stalker as stalker_mod
+        if not termux_env.is_android():
+            from cli.network_ui import ExportDestinationScreen
 
+            self.push_screen(ExportDestinationScreen(), self._on_export_destination)
+            return
+        self._execute_network_export(output_dir=None)
+
+    def _on_export_destination(self, destination: Path | None) -> None:
+        if destination is None:
+            return
+        save_export_dir_pref(str(destination))
+        self._execute_network_export(output_dir=destination)
+
+    def _execute_network_export(self, output_dir: Path | None = None) -> None:
+        import monitor.stalker as stalker_mod
+        from monitor import data_usage, outage_log, tickets
+
+        self._contract_flush_quality()
         full_ips = bool(self._network_config.get("include_full_ip_exports", False))
         has_ping = self._network_history is not None and bool(
             self._network_history.snapshot()
         )
         self._refresh_active_plan()
+        profile = self._active_profile
+        pid = profile.id if profile is not None else None
+        session_samples = data_usage.samples_for_report(profile)
+        has_persisted = bool(
+            session_samples
+            or outage_log.load_quality_samples(profile_id=pid)
+            or outage_log.load_outages(profile_id=pid)
+            or (
+                profile is not None
+                and (tickets.load_tickets(profile_id=profile.id) or profile.has_quota)
+            )
+        )
+        consumer = load_consumer_info()
+        network_kind = (
+            self._active_network.kind.value if self._active_network is not None else ""
+        )
         stalker_mod.set_report_context(
             target_rows=self._network_history.summary_rows(include_full_ips=full_ips)
             if has_ping
             else [],
             usage_bytes=self._mobile_usage_bytes,
-            has_data=has_ping,
+            has_data=has_ping or has_persisted,
+            link_mbps=self._wired_link_mbps(),
+            session_samples=session_samples,
+            network_kind=network_kind,
+            consumer_name=consumer["name"],
+            consumer_document=consumer["document"],
         )
-        message = stalker_mod.export_combined_report()
+        message = stalker_mod.export_combined_report(output_dir=output_dir)
         if not stalker_mod.is_export_running():
             self.notify(message, severity="warning")
             return
         self._last_export_path = None
         self._network_log(f"[cyan]{t('network.export_started')}[/]")
         if has_ping:
-            self._run_network_export()
+            self._run_network_export(output_dir=output_dir)
         if self._export_poll_timer is not None:
             self._export_poll_timer.stop()
         self._export_poll_timer = self.set_interval(0.5, self._poll_export_status)
 
     @work(thread=True, exclusive=True)
-    def _run_network_export(self) -> None:
+    def _run_network_export(self, output_dir: Path | None = None) -> None:
         """CSV detalhado por destino; o PDF sai pelo laudo de conformidade."""
         try:
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_dir = Path(output_dir) if output_dir is not None else Path("exports")
             csv_path = self._network_history.export_csv(
-                Path("exports") / f"ping_targets_{stamp}.csv",
+                base_dir / f"ping_targets_{stamp}.csv",
                 include_full_ips=bool(
                     self._network_config.get("include_full_ip_exports", False)
                 ),
@@ -3101,14 +3248,23 @@ class VareduraTextualApp(
         if target is None or not Path(target).exists():
             self.notify(t("network.share_empty"), severity="warning")
             return
+        self._share_network_report_bg(Path(target))
+
+    @work(thread=True, exclusive=True, group="share-report")
+    def _share_network_report_bg(self, target: Path) -> None:
         if termux_env.is_termux():
             ok = termux_env.share_file(target, title="Varedura")
         else:
             ok = termux_env.open_file_or_url(str(target))
+        self.call_from_thread(self._finish_share_network_report, target, ok)
+
+    def _finish_share_network_report(self, target: Path, ok: bool) -> None:
         if ok:
             self.notify(t("network.shared_ok", path=str(target)))
         else:
-            self.notify(t("network.export_failed", error="share unavailable"), severity="warning")
+            self.notify(
+                t("network.export_failed", error="share unavailable"), severity="warning"
+            )
 
     def _poll_export_status(self) -> None:
         from monitor.stalker import get_export_status, get_last_export_path
@@ -3132,23 +3288,33 @@ class VareduraTextualApp(
 
     @work(thread=True, exclusive=False, group="export-publish")
     def _publish_exports(self, paths: list[Path], open_first: bool = False) -> None:
-        """Android: copia os relatórios para Documentos/Varedura e abre o PDF."""
-        if not termux_env.is_android():
-            return
-        published = [termux_env.publish_export(path) for path in paths]
-        done = [item for item in published if item is not None]
-        if done:
-            message = t("network.export_published", count=len(done), folder=str(done[0].parent))
-            self.call_from_thread(self._network_log, f"[green]{message}[/]")
-            self.call_from_thread(self.notify, message)
-        elif not self._storage_access_requested:
-            self._storage_access_requested = True
-            termux_env.request_storage_access()
-            self.call_from_thread(
-                self.notify, t("network.export_storage_hint"), severity="warning", timeout=12
-            )
+        """Android: copia os relatórios para Documentos/Varedura; abre o PDF ao concluir."""
+        published: list[Path | None] = []
+        if termux_env.is_android():
+            published = [termux_env.publish_export(path) for path in paths]
+            done = [item for item in published if item is not None]
+            if done:
+                message = t(
+                    "network.export_published", count=len(done), folder=str(done[0].parent)
+                )
+                self.call_from_thread(self._network_log, f"[green]{message}[/]")
+                self.call_from_thread(self.notify, message)
+            else:
+                should_request = False
+                with self._storage_access_lock:
+                    if not self._storage_access_requested:
+                        self._storage_access_requested = True
+                        should_request = True
+                if should_request:
+                    termux_env.request_storage_access()
+                    self.call_from_thread(
+                        self.notify,
+                        t("network.export_storage_hint"),
+                        severity="warning",
+                        timeout=12,
+                    )
         if open_first and paths:
-            target = published[0] or paths[0]
+            target = (published[0] if published else None) or paths[0]
             termux_env.open_file_or_url(str(target))
 
     def _network_log(self, message) -> None:
@@ -3159,13 +3325,19 @@ class VareduraTextualApp(
         language = get_language()
         self._refresh_dashboard_status()
         if "settings" in self._hydrated_tabs:
-            self.query_one("#settings-status", RichRenderable).update(
-                build_settings_status_table(language, git_autoupdate=git_auto)
-            )
+            try:
+                self.query_one("#settings-status", RichRenderable).update(
+                    build_settings_status_table(language, git_autoupdate=git_auto)
+                )
+            except Exception:
+                pass
         if "docker" in self._hydrated_tabs:
-            self.query_one("#cleanup-summary", RichRenderable).update(
-                build_cleanup_status_panel(get_cleanup_steps())
-            )
+            try:
+                self.query_one("#cleanup-summary", RichRenderable).update(
+                    build_cleanup_status_panel(get_cleanup_steps())
+                )
+            except Exception:
+                pass
 
     def _write_dashboard_log(self, message) -> None:
         self.query_one("#dashboard-log", RichLog).write(message)

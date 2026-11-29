@@ -83,14 +83,15 @@ def get_listening_ports() -> Tuple[List[PortInfo], List[PortInfo], int]:
             continue
 
         porta = conn.laddr.port
-        key = f"{porta}-{conn.pid}-{'TCP' if is_tcp else 'UDP'}"
+        protocolo = "TCP" if is_tcp else "UDP"
+        key = (porta, conn.laddr.ip, conn.pid, protocolo)
 
         if key in seen_keys:
             continue
         seen_keys.add(key)
 
         processo = "N/A"
-        if conn.pid:
+        if conn.pid is not None:
             try:
                 proc = psutil.Process(conn.pid)
                 processo = proc.name()
@@ -101,7 +102,7 @@ def get_listening_ports() -> Tuple[List[PortInfo], List[PortInfo], int]:
             porta=porta,
             pid=conn.pid,
             processo=processo,
-            protocolo="TCP" if is_tcp else "UDP",
+            protocolo=protocolo,
             endereco=conn.laddr.ip if conn.laddr.ip != "0.0.0.0" else "Todas",
         )
 
@@ -186,31 +187,38 @@ def search_port(porta_numero: int) -> List[Dict]:
 
     for conn in connections:
         if conn.laddr and conn.laddr.port == porta_numero:
-            if conn.pid:
-                try:
-                    processo = psutil.Process(conn.pid)
-                    info = {
-                        "protocolo": "TCP"
-                        if conn.type == socket.SOCK_STREAM
-                        else "UDP",
+            protocolo = "TCP" if conn.type == socket.SOCK_STREAM else "UDP"
+            if conn.pid is None:
+                encontrados.append(
+                    {
+                        "protocolo": protocolo,
+                        "status": conn.status,
+                        "pid": None,
+                        "nome": "N/A",
+                        "memoria_mb": 0,
+                    }
+                )
+                continue
+            try:
+                processo = psutil.Process(conn.pid)
+                info = {
+                    "protocolo": protocolo,
+                    "status": conn.status,
+                    "pid": conn.pid,
+                    "nome": processo.name(),
+                    "memoria_mb": processo.memory_info().rss / 1024 / 1024,
+                }
+                encontrados.append(info)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                encontrados.append(
+                    {
+                        "protocolo": protocolo,
                         "status": conn.status,
                         "pid": conn.pid,
-                        "nome": processo.name(),
-                        "memoria_mb": processo.memory_info().rss / 1024 / 1024,
+                        "nome": "Acesso Negado",
+                        "memoria_mb": 0,
                     }
-                    encontrados.append(info)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    encontrados.append(
-                        {
-                            "protocolo": "TCP"
-                            if conn.type == socket.SOCK_STREAM
-                            else "UDP",
-                            "status": conn.status,
-                            "pid": conn.pid,
-                            "nome": "Acesso Negado",
-                            "memoria_mb": 0,
-                        }
-                    )
+                )
 
     return encontrados
 

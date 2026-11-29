@@ -549,6 +549,7 @@ def load_private_inventory(
 
     store = IdentityStore(state_path)
     region_list = list(regioes)
+    matched_region_indices: set[int] = set()
     sources: dict[tuple[str, str, int, str], CameraSource] = {}
 
     for map_host, credential in sorted(conhecidos.items()):
@@ -573,11 +574,11 @@ def load_private_inventory(
             continue
 
         _, host, port, resource = identity
-        matching_region = next(
-            (
-                region
-                for region in region_list
-                if str(getattr(region, "endereco", "")).rstrip(".").casefold() == host
+        matching_idx: int | None = None
+        matching_region = None
+        for idx, region in enumerate(region_list):
+            if (
+                str(getattr(region, "endereco", "")).rstrip(".").casefold() == host
                 and int(getattr(region, "porta", 554)) == port
                 and (
                     not getattr(region, "caminho", "")
@@ -593,9 +594,12 @@ def load_private_inventory(
                     )[3]
                     == resource
                 )
-            ),
-            None,
-        )
+            ):
+                matching_idx = idx
+                matching_region = region
+                break
+        if matching_idx is not None:
+            matched_region_indices.add(matching_idx)
         proposed = getattr(matching_region, "rotulo", None)
         username = str(getattr(credential, "usuario", "") or "")
         password = str(getattr(credential, "senha", "") or "")
@@ -614,7 +618,9 @@ def load_private_inventory(
             height=height,
         )
 
-    for region in region_list:
+    for idx, region in enumerate(region_list):
+        if idx in matched_region_indices:
+            continue
         host = str(getattr(region, "endereco", "")).strip()
         if not host:
             continue
@@ -687,6 +693,8 @@ class FFmpegRunner:
             "-y",
             "-rtsp_transport",
             "tcp",
+            "-timeout",
+            str(int(self.timeout * 1_000_000)),
             "-i",
             camera.url,
             "-frames:v",
@@ -698,8 +706,11 @@ class FFmpegRunner:
         try:
             result = subprocess.run(
                 command,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout + 5,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -728,8 +739,11 @@ class FFmpegRunner:
 
     @staticmethod
     def _capture_failure(stderr: str) -> CaptureResult:
-        lowered = stderr.casefold()
-        if any(token in lowered for token in ("401", "unauthorized", "authentication")):
+        lowered = redact_sensitive(stderr).casefold()
+        if any(
+            token in lowered
+            for token in ("401", "403", "unauthorized", "forbidden", "authentication")
+        ):
             return CaptureResult(False, "auth_required", "authentication_required")
         if any(
             token in lowered
@@ -944,13 +958,26 @@ class CameraBridge:
         self._ensure_directories()
         record = self._process_record()
         payload = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-        for _attempt in range(3):
+        for attempt in range(3):
             try:
                 fd = os.open(
                     self.lock_path,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o600,
                 )
+            except PermissionError:
+                if not self.lock_path.exists():
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                existing = _read_json(self.lock_path) or {}
+                if self._record_is_live(existing, self.output_dir):
+                    raise BridgeAlreadyRunning(
+                        "uma ponte já está ativa para este diretório"
+                    )
+                time.sleep(0.05 * (attempt + 1))
+                continue
             except FileExistsError:
                 existing = _read_json(self.lock_path) or {}
                 if self._record_is_live(existing, self.output_dir):
@@ -969,6 +996,8 @@ class CameraBridge:
                     self.lock_path.unlink()
                 except FileNotFoundError:
                     pass
+                except PermissionError:
+                    time.sleep(0.05 * (attempt + 1))
                 continue
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)
@@ -988,15 +1017,17 @@ class CameraBridge:
     def release_lock(self) -> None:
         if not self._lock_owned:
             return
-        for path in (self.pid_path, self.lock_path):
-            current = _read_json(path)
-            if not current or current.get("instanceId") != self.instance_id:
-                continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        self._lock_owned = False
+        try:
+            for path in (self.pid_path, self.lock_path):
+                current = _read_json(path)
+                if not current or current.get("instanceId") != self.instance_id:
+                    continue
+                try:
+                    path.unlink()
+                except (FileNotFoundError, OSError):
+                    pass
+        finally:
+            self._lock_owned = False
 
     def _recover_processing_commands(self) -> None:
         for path in self.processing_dir.glob("*.json"):
@@ -1041,7 +1072,7 @@ class CameraBridge:
             if path.stem in known_ids or not _valid_uuid(path.stem):
                 continue
             try:
-                if path.is_symlink():
+                if _is_link_like(path):
                     path.unlink(missing_ok=True)
                 elif (
                     path.is_file()
@@ -1127,8 +1158,10 @@ class CameraBridge:
         pending = set(self._snapshot_futures.values())
         now = time.monotonic()
         for camera in self.cameras.values():
-            last = self._last_snapshot_attempt.get(camera.id, 0.0)
-            if camera.id in pending or now - last < self.snapshot_interval:
+            last = self._last_snapshot_attempt.get(camera.id)
+            if camera.id in pending or (
+                last is not None and now - last < self.snapshot_interval
+            ):
                 continue
             destination = self.snapshots_dir / f"{camera.id}.jpg"
             future = self._executor.submit(
@@ -1304,7 +1337,7 @@ class CameraBridge:
         session_dir = self._session_path(session_id)
         for pattern in ("*.ts", "*.m3u8", "*.tmp"):
             for path in session_dir.glob(pattern):
-                if path.is_file() and not path.is_symlink():
+                if path.is_file() and not _is_link_like(path):
                     try:
                         path.unlink(missing_ok=True)
                     except OSError:
@@ -1317,40 +1350,74 @@ class CameraBridge:
         active = self.active_session
         if active is None:
             return False
-        self._write_session(
-            active.session_id,
-            active.camera_id,
-            "stopping",
-            active.created_at,
-        )
-        self._terminate_process(active.process)
-        self._remove_process_marker(active.session_id)
-        self._cleanup_session_media(active.session_id)
-        self._write_session(
-            active.session_id,
-            active.camera_id,
-            "stopped",
-            active.created_at,
-            error_code=reason,
-        )
-        self.active_session = None
+        try:
+            try:
+                self._write_session(
+                    active.session_id,
+                    active.camera_id,
+                    "stopping",
+                    active.created_at,
+                )
+            except OSError:
+                _log.warning(
+                    "Falha ao gravar estado stopping da sessão %s",
+                    active.session_id,
+                )
+        finally:
+            self._terminate_process(active.process)
+            self._remove_process_marker(active.session_id)
+            try:
+                self._cleanup_session_media(active.session_id)
+            except OSError:
+                _log.warning(
+                    "Falha ao limpar mídia da sessão %s",
+                    active.session_id,
+                )
+            try:
+                self._write_session(
+                    active.session_id,
+                    active.camera_id,
+                    "stopped",
+                    active.created_at,
+                    error_code=reason,
+                )
+            except OSError:
+                _log.warning(
+                    "Falha ao gravar estado stopped da sessão %s",
+                    active.session_id,
+                )
+            self.active_session = None
         return True
 
     def _fail_active(self, error_code: str) -> None:
         active = self.active_session
         if active is None:
             return
-        self._terminate_process(active.process)
-        self._remove_process_marker(active.session_id)
-        self._cleanup_session_media(active.session_id)
-        self._write_session(
-            active.session_id,
-            active.camera_id,
-            "error",
-            active.created_at,
-            error_code=error_code,
-        )
-        self.active_session = None
+        try:
+            self._terminate_process(active.process)
+            self._remove_process_marker(active.session_id)
+            try:
+                self._cleanup_session_media(active.session_id)
+            except OSError:
+                _log.warning(
+                    "Falha ao limpar mídia da sessão %s",
+                    active.session_id,
+                )
+            try:
+                self._write_session(
+                    active.session_id,
+                    active.camera_id,
+                    "error",
+                    active.created_at,
+                    error_code=error_code,
+                )
+            except OSError:
+                _log.warning(
+                    "Falha ao gravar estado error da sessão %s",
+                    active.session_id,
+                )
+        finally:
+            self.active_session = None
 
     def _session_media_state(self, session_id: str) -> tuple[bool, int]:
         session_dir = self._session_path(session_id)
@@ -1358,7 +1425,7 @@ class CameraBridge:
         try:
             playlist_ready = (
                 playlist.is_file()
-                and not playlist.is_symlink()
+                and not _is_link_like(playlist)
                 and playlist.stat().st_size > 0
             )
         except OSError:
@@ -1369,7 +1436,7 @@ class CameraBridge:
             try:
                 if (
                     segment.is_file()
-                    and not segment.is_symlink()
+                    and not _is_link_like(segment)
                     and segment.stat().st_size > 0
                 ):
                     has_segment = True
@@ -1440,6 +1507,11 @@ class CameraBridge:
         session_id = command.get("sessionId")
         camera_id = command.get("cameraId")
         if not _valid_uuid(session_id) or not _valid_uuid(camera_id):
+            return
+        if (
+            self.active_session is not None
+            and self.active_session.session_id == session_id
+        ):
             return
         session_dir = self._session_path(session_id)
         session_dir.mkdir(parents=True, exist_ok=True)
@@ -1540,7 +1612,7 @@ class CameraBridge:
                 return self._ack(command, "rejected", error_code="camera_not_found")
             if not self.runner.available:
                 return self._ack(command, "error", error_code="ffmpeg_unavailable")
-            self._last_snapshot_attempt[camera_id] = 0.0
+            self._last_snapshot_attempt.pop(camera_id, None)
             return self._ack(command, "accepted")
 
         if action == "start":
@@ -1555,7 +1627,13 @@ class CameraBridge:
                 return self._ack(command, "error", error_code="ffmpeg_unavailable")
             if self.active_session is not None:
                 if self.active_session.session_id == session_id:
-                    return self._ack(command, "accepted")
+                    if self.active_session.camera_id == camera_id:
+                        return self._ack(command, "accepted")
+                    return self._ack(
+                        command,
+                        "rejected",
+                        error_code="session_limit_reached",
+                    )
                 self._write_start_failure(command, "session_replaced")
                 return self._ack(
                     command,
@@ -1638,8 +1716,13 @@ class CameraBridge:
         return self._ack(command, "rejected", error_code="session_not_found")
 
     def _process_command_file(self, source: Path) -> None:
-        if source.is_symlink():
-            source.unlink(missing_ok=True)
+        if _is_link_like(source):
+            try:
+                source.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        if not source.is_file():
             return
         try:
             if source.stat().st_size > MAX_COMMAND_BYTES:
@@ -1696,16 +1779,21 @@ class CameraBridge:
         candidates = list(self.inbox_dir.glob("*.json"))
 
         def order(path: Path) -> tuple[float, int, str]:
+            try:
+                if _is_link_like(path) or not path.is_file():
+                    return (float("-inf"), 0, path.name)
+                st = path.stat()
+                if st.st_size > MAX_COMMAND_BYTES:
+                    return (float("-inf"), st.st_mtime_ns, path.name)
+                written_at = st.st_mtime_ns
+            except OSError:
+                return (float("-inf"), 0, path.name)
             data = _read_json(path) or {}
             requested_at = _parse_iso(data.get("requestedAt"))
             try:
                 timestamp = requested_at.timestamp() if requested_at else float("-inf")
             except (OSError, OverflowError, ValueError):
                 timestamp = float("-inf")
-            try:
-                written_at = path.stat().st_mtime_ns
-            except OSError:
-                written_at = 0
             return (timestamp, written_at, str(data.get("commandId", path.name)))
 
         for path in sorted(candidates, key=order):
@@ -1718,7 +1806,7 @@ class CameraBridge:
         survivors: list[tuple[float, Path]] = []
         for path in self.outbox_dir.glob("*.json"):
             try:
-                if path.is_symlink():
+                if _is_link_like(path):
                     path.unlink(missing_ok=True)
                     continue
                 modified = path.stat().st_mtime
@@ -1765,19 +1853,23 @@ class CameraBridge:
                 self.tick()
                 self._stop_event.wait(self.poll_interval)
         finally:
-            if self.active_session is not None:
-                self._stop_active("stopped_by_request")
-            self._executor.shutdown(wait=True, cancel_futures=True)
             try:
-                self.write_catalog(bridge_status="unavailable")
-            except OSError:
-                pass
-            self.release_lock()
+                if self.active_session is not None:
+                    self._stop_active("stopped_by_request")
+            except Exception:
+                _log.exception("Erro ao encerrar sessão ativa")
+            finally:
+                self._executor.shutdown(wait=True, cancel_futures=True)
+                try:
+                    self.write_catalog(bridge_status="unavailable")
+                except OSError:
+                    pass
+                self.release_lock()
 
 
 def _positive_float(value: str) -> float:
     parsed = float(value)
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError("deve ser maior que zero")
     return parsed
 

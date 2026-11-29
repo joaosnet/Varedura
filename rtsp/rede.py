@@ -88,7 +88,7 @@ def detectar_redes() -> list[RedeLocal]:
         base = _base24(ip)
         primaria = base == base_primaria
         # Mantém o IP que corresponde ao primário quando há colisão de /24.
-        if base not in redes or primaria:
+        if base not in redes or ip == primario:
             redes[base] = RedeLocal(base=base, ip_local=ip, primaria=primaria)
 
     ordenadas = sorted(redes.values(), key=lambda r: (not r.primaria, r.base))

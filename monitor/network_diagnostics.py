@@ -280,6 +280,10 @@ def _terminate_process(process: subprocess.Popen[str]) -> None:
                 os.killpg(process.pid, signal.SIGKILL)
             except OSError:
                 pass
+            try:
+                process.wait(timeout=0.2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             return
     try:
         parent = psutil.Process(process.pid)
@@ -302,6 +306,23 @@ def _terminate_process(process: subprocess.Popen[str]) -> None:
             process.kill()
         except OSError:
             pass
+
+
+def _drain_stream(stream: Any, sink: list[str], *, limit: int = 32_768) -> None:
+    if stream is None:
+        return
+    collected = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            if collected < limit:
+                piece = chunk[: limit - collected]
+                sink.append(piece)
+                collected += len(piece)
+    except (OSError, ValueError):
+        pass
 
 
 class SubprocessCommandRunner:
@@ -344,6 +365,22 @@ class SubprocessCommandRunner:
                 duration_ms=(time.monotonic() - started) * 1000,
             )
 
+        stdout_pipe = getattr(process, "stdout", None)
+        stderr_pipe = getattr(process, "stderr", None)
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        readers: list[threading.Thread] = []
+        for pipe, sink in ((stdout_pipe, stdout_chunks), (stderr_pipe, stderr_chunks)):
+            if pipe is not None:
+                reader = threading.Thread(
+                    target=_drain_stream,
+                    args=(pipe, sink),
+                    daemon=True,
+                    name="diag-pipe-drain",
+                )
+                reader.start()
+                readers.append(reader)
+
         deadline = started + timeout
         cancelled = False
         timed_out = False
@@ -356,13 +393,46 @@ class SubprocessCommandRunner:
                 timed_out = True
                 _terminate_process(process)
                 break
-            time.sleep(0.02)
+            if cancel_event is not None:
+                cancel_event.wait(0.02)
+            else:
+                time.sleep(0.02)
 
-        try:
-            stdout, stderr = process.communicate(timeout=0.2)
-        except subprocess.TimeoutExpired:
-            _terminate_process(process)
-            stdout, stderr = process.communicate()
+        if readers:
+            if process.poll() is None and hasattr(process, "wait"):
+                try:
+                    process.wait(timeout=0.2)
+                except (OSError, subprocess.TimeoutExpired):
+                    _terminate_process(process)
+                    try:
+                        process.wait(timeout=0.2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            for reader in readers:
+                reader.join(timeout=0.25)
+            for pipe, reader in zip((stdout_pipe, stderr_pipe), readers, strict=False):
+                if pipe is not None and not reader.is_alive():
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            stdout = "".join(stdout_chunks)
+            stderr = "".join(stderr_chunks)
+        else:
+            try:
+                stdout, stderr = process.communicate(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                _terminate_process(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    for pipe in (stdout_pipe, stderr_pipe):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    stdout, stderr = "", ""
         return CommandResult(
             command,
             process.returncode,
@@ -380,8 +450,10 @@ _VIRTUAL_NAMES = re.compile(
     r"(?i)(loopback|virtual|vmware|vbox|hyper-v|docker|podman|wsl|bridge|veth|tap)"
 )
 _VPN_NAMES = re.compile(
-    r"(?i)(vpn|wireguard|wg\d*|tun\d*|tap\d*|tailscale|zerotier|forti|anyconnect)"
+    r"(?i)(?:^(?:wg|tun|tap)\d+$|vpn|wireguard|tailscale|zerotier|forti|anyconnect)"
 )
+_TUNNEL_TRANSITION_NAMES = re.compile(r"(?i)(isatap|teredo)")
+_MACOS_UTUN_NAME = re.compile(r"(?i)^utun\d+$")
 _WIFI_NAMES = re.compile(r"(?i)(wi-?fi|wireless|wlan|airport|802\.11)")
 
 
@@ -595,6 +667,8 @@ def _parse_route(
     system: str,
     output: str,
     interfaces: tuple[NetworkInterface, ...],
+    *,
+    interface_indices: Mapping[int, str] | None = None,
 ) -> tuple[str | None, str | None, bool]:
     gateway: str | None = None
     interface: str | None = None
@@ -606,36 +680,58 @@ def _parse_route(
             parts = line.split()
             if len(parts) < 5 or parts[:2] != ["0.0.0.0", "0.0.0.0"]:
                 continue
-            if not _valid_ip(parts[2]) or not _valid_ip(parts[3]):
+            if not _valid_ip(parts[-2]) or not parts[-1].isdigit():
                 continue
-            try:
-                metric = int(parts[4])
-            except ValueError:
-                metric = 0
+            metric = int(parts[-1])
+            gw_tokens = parts[2:-2]
+            if not gw_tokens:
+                continue
+            if len(gw_tokens) == 1 and _valid_ip(gw_tokens[0]):
+                cand_gateway: str | None = gw_tokens[0]
+            else:
+                cand_gateway = None
             if metric < best_metric:
-                gateway, best_address, best_metric = parts[2], parts[3], metric
+                gateway, best_address, best_metric = cand_gateway, parts[-2], metric
                 route_present = True
         if not route_present:
+            best_v6_metric = float("inf")
+            best_v6_index = -1
             for line in output.splitlines():
                 parts = line.split()
                 if "::/0" not in parts:
                     continue
-                route_present = True
                 prefix_index = parts.index("::/0")
-                if prefix_index + 1 < len(parts) and _valid_ip(parts[prefix_index + 1]):
-                    gateway = parts[prefix_index + 1].split("%", 1)[0]
                 try:
-                    interface_index = int(parts[0])
+                    metric = (
+                        int(parts[prefix_index - 1]) if prefix_index >= 2 else 0
+                    )
+                except ValueError:
+                    metric = 0
+                if metric >= best_v6_metric:
+                    continue
+                best_v6_metric = metric
+                route_present = True
+                if prefix_index + 1 < len(parts) and _valid_ip(
+                    parts[prefix_index + 1]
+                ):
+                    gateway = parts[prefix_index + 1].split("%", 1)[0]
+                else:
+                    gateway = None
+                try:
+                    best_v6_index = int(parts[0])
                 except (ValueError, IndexError):
-                    interface_index = -1
-                for item in interfaces:
-                    try:
-                        if socket.if_nametoindex(item.name) == interface_index:
-                            interface = item.name
-                            break
-                    except OSError:
-                        continue
-                break
+                    best_v6_index = -1
+            if route_present and best_v6_index >= 0:
+                if interface_indices and best_v6_index in interface_indices:
+                    interface = interface_indices[best_v6_index]
+                else:
+                    for item in interfaces:
+                        try:
+                            if socket.if_nametoindex(item.name) == best_v6_index:
+                                interface = item.name
+                                break
+                        except OSError:
+                            continue
         if best_address:
             interface = next(
                 (item.name for item in interfaces if best_address in item.ipv4), None
@@ -701,6 +797,7 @@ def _default_route_command(system: str, *, ipv6: bool = False) -> tuple[str, ...
 
 def _windows_dns_command() -> tuple[str, ...]:
     script = (
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
         "$dns=Get-DnsClientServerAddress | Select-Object InterfaceAlias,ServerAddresses;"
         "$ip=Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceAlias,Dhcp;"
         "$adapters=Get-NetAdapter | Select-Object Name,InterfaceGuid,InterfaceIndex;"
@@ -782,6 +879,27 @@ def _parse_windows_adapter_ids(output: str) -> dict[str, str]:
         stable_id = str(row.get("InterfaceGuid") or "").strip()
         if name and re.fullmatch(r"\{?[0-9A-Fa-f-]{36}\}?", stable_id):
             result[name] = stable_id.strip("{}").lower()
+    return result
+
+
+def _parse_windows_adapter_indices(output: str) -> dict[int, str]:
+    try:
+        payload = json.loads(output)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get("Adapters") or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    result: dict[int, str] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or "").strip()
+        index = row.get("InterfaceIndex")
+        if name and isinstance(index, int) and not isinstance(index, bool):
+            result[index] = name
     return result
 
 
@@ -1022,17 +1140,50 @@ def _collect_proxy_configuration(
     )
 
 
+def _is_vpn_interface(
+    item: NetworkInterface, *, active_interface: str | None = None
+) -> bool:
+    if not item.is_up:
+        return False
+    if _TUNNEL_TRANSITION_NAMES.search(item.name):
+        return False
+    if _MACOS_UTUN_NAME.match(item.name):
+        has_routable_ip = False
+        for addr_str in (*item.ipv4, *item.ipv6):
+            try:
+                addr = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if (
+                not addr.is_link_local
+                and not addr.is_loopback
+                and not addr.is_unspecified
+            ):
+                has_routable_ip = True
+                break
+        return has_routable_ip or item.name == active_interface
+    return bool(_VPN_NAMES.search(item.name))
+
+
 def _process_security_flags(
     cancel_event: threading.Event | None = None,
+    *,
+    deadline: float | None = None,
 ) -> tuple[bool, bool]:
     fortinet = False
     vpn = False
+    if cancel_event is not None and cancel_event.is_set():
+        return fortinet, vpn
+    if deadline is not None and time.monotonic() >= deadline:
+        return fortinet, vpn
     try:
         processes = psutil.process_iter(["name"])
     except (OSError, RuntimeError):
         return fortinet, vpn
     for process in processes:
         if cancel_event is not None and cancel_event.is_set():
+            break
+        if deadline is not None and time.monotonic() >= deadline:
             break
         try:
             name = (process.info.get("name") or "").casefold()
@@ -1044,6 +1195,16 @@ def _process_security_flags(
         elif any(token in name for token in ("openvpn", "wireguard", "anyconnect")):
             vpn = True
     return fortinet, vpn
+
+
+def _detect_platform_name(platform_name: str | None) -> str:
+    if platform_name is not None:
+        return platform_name.lower()
+    from varedura.termux_env import is_android
+
+    if is_android():
+        return "android"
+    return platform.system().lower()
 
 
 class SnapshotCollector:
@@ -1058,7 +1219,7 @@ class SnapshotCollector:
         command_exists: Callable[[str], str | None] = shutil.which,
     ) -> None:
         self.command_runner = command_runner or SubprocessCommandRunner()
-        self.platform_name = (platform_name or platform.system()).lower()
+        self.platform_name = _detect_platform_name(platform_name)
         self.environ = environ if environ is not None else os.environ
         self.command_exists = command_exists
 
@@ -1140,12 +1301,14 @@ class SnapshotCollector:
             fallback = _try_ip_route_get()
             if fallback[0]:
                 gateway, route_interface, route_present = fallback
+        ipv6_route_stdout = ""
         if not route_present and has_ipv6 and deadline - time.monotonic() > 0.08:
             ipv6_route = self.command_runner.run(
                 _default_route_command(self.platform_name, ipv6=True),
                 timeout=max(0.05, min(0.9, deadline - time.monotonic())),
                 cancel_event=cancel_event,
             )
+            ipv6_route_stdout = ipv6_route.stdout
             gateway, route_interface, route_present = _parse_route(
                 self.platform_name, ipv6_route.stdout, interfaces
             )
@@ -1182,6 +1345,19 @@ class SnapshotCollector:
                     timeout=min(1.9, remaining),
                     cancel_event=cancel_event,
                 )
+                adapter_indices = _parse_windows_adapter_indices(dns_result.stdout)
+                if ipv6_route_stdout and adapter_indices:
+                    resolved_gw, resolved_iface, resolved_present = _parse_route(
+                        self.platform_name,
+                        ipv6_route_stdout,
+                        interfaces,
+                        interface_indices=adapter_indices,
+                    )
+                    if resolved_present:
+                        gateway = resolved_gw
+                        if resolved_iface:
+                            route_interface = resolved_iface
+                            active = resolved_iface
                 dns_servers = _parse_windows_dns(
                     dns_result.stdout, interface_name=active
                 )
@@ -1295,9 +1471,19 @@ class SnapshotCollector:
         )
         ipv6_only = bool(selected_v6) and not selected_v4
         interface_vpn = any(
-            item.is_up and _VPN_NAMES.search(item.name) for item in interfaces
+            _is_vpn_interface(item, active_interface=active) for item in interfaces
         )
-        fortinet, process_vpn = _process_security_flags(cancel_event)
+        if deadline - time.monotonic() <= 0 or (
+            cancel_event is not None and cancel_event.is_set()
+        ):
+            fortinet, process_vpn = False, False
+        else:
+            try:
+                fortinet, process_vpn = _process_security_flags(
+                    cancel_event, deadline=deadline
+                )
+            except TypeError:
+                fortinet, process_vpn = _process_security_flags(cancel_event)
         vpn_active = bool(interface_vpn or process_vpn)
         remote = bool(
             self.environ.get("SSH_CONNECTION")
@@ -1455,11 +1641,10 @@ class SystemProbeBackend:
         ca_file: str | None = None,
     ) -> HttpObservation:
         def request() -> HttpObservation:
-            handlers: list[Any] = [urllib.request.ProxyHandler(dict(proxies))]
-            if urllib.parse.urlsplit(url).scheme == "https":
-                handlers.append(
-                    urllib.request.HTTPSHandler(context=_system_ssl_context(ca_file))
-                )
+            handlers: list[Any] = [
+                urllib.request.ProxyHandler(dict(proxies)),
+                urllib.request.HTTPSHandler(context=_system_ssl_context(ca_file)),
+            ]
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(
                 url,
@@ -1485,19 +1670,22 @@ class SystemProbeBackend:
                     )
             except urllib.error.HTTPError as exc:
                 try:
-                    body = exc.read(4096).decode("utf-8", errors="replace")
-                except OSError:
-                    body = ""
-                return HttpObservation(
-                    exc.code,
-                    _redact_text(exc.geturl()),
-                    body,
-                    {
-                        key.casefold(): _redact_text(value)
-                        for key, value in exc.headers.items()
-                    },
-                    _redact_text(str(exc)),
-                )
+                    try:
+                        body = exc.read(4096).decode("utf-8", errors="replace")
+                    except OSError:
+                        body = ""
+                    return HttpObservation(
+                        exc.code,
+                        _redact_text(exc.geturl()),
+                        body,
+                        {
+                            key.casefold(): _redact_text(value)
+                            for key, value in exc.headers.items()
+                        },
+                        _redact_text(str(exc)),
+                    )
+                finally:
+                    exc.close()
 
         value, error, timed_out, cancelled = _bounded_daemon_call(
             request, timeout=timeout, cancel_event=cancel_event
@@ -1518,15 +1706,9 @@ class SystemProbeBackend:
         timeout: float,
         cancel_event: threading.Event | None,
     ) -> CommandResult:
-        if platform.system().lower() == "windows":
-            milliseconds = max(100, int(timeout * 1000))
-            args = ("ping.exe", "-n", "1", "-w", str(milliseconds), host)
-        elif platform.system().lower() == "darwin":
-            milliseconds = max(100, int(timeout * 1000))
-            args = ("ping", "-c", "1", "-W", str(milliseconds), host)
-        else:
-            seconds = max(1, int(timeout + 0.999))
-            args = ("ping", "-c", "1", "-W", str(seconds), host)
+        from monitor.ping_targets import build_ping_command
+
+        args = tuple(build_ping_command(host, timeout_seconds=max(0.1, timeout)))
         return self.command_runner.run(
             args, timeout=timeout + 0.2, cancel_event=cancel_event
         )
@@ -2089,6 +2271,7 @@ class NetworkDiagnosticEngine:
                 portal = bool(
                     cause is FailureCause.INCONCLUSIVE
                     and observation.status_code is not None
+                    and 200 <= observation.status_code < 400
                     and (redirected or (expected and expected not in observation.body))
                 )
                 if cause is FailureCause.PROXY_AUTH_REQUIRED:

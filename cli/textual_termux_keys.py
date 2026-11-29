@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import atexit
 import shlex
+import threading
 
 from textual import events, work
 from textual.widgets import Input, Label
@@ -40,27 +41,44 @@ class TermuxKeysMixin:
         self._keyboard_key_installed = False
         self._native_dialog_active = False
         self._max_rows_seen = 0
+        self._last_termux_width = 0
+        self._termux_keys_lock = threading.Lock()
+        self._termux_keys_stopped = False
+        self._termux_keys_atexit_cb = None
 
     # -- ciclo de vida -------------------------------------------------------
     @work(thread=True, exclusive=True, group="termux-keys")
     def _termux_keys_start(self) -> None:
-        self._macro_commands = termux_env.extra_key_macros()
-        # Remove restos de uma execução interrompida antes de instalar de novo.
-        termux_env.set_keyboard_key(False, reload=False)
-        if termux_env.set_keyboard_key(True):
-            self._keyboard_key_installed = True
-            atexit.register(termux_env.set_keyboard_key, False)
+        macros = termux_env.extra_key_macros()
+        with self._termux_keys_lock:
+            if self._termux_keys_stopped:
+                return
+            self._macro_commands = macros
+            # Remove restos de uma execução interrompida antes de instalar de novo.
+            termux_env.set_keyboard_key(False, reload=False)
+            if termux_env.set_keyboard_key(True):
+                self._keyboard_key_installed = True
+                if self._termux_keys_atexit_cb is None:
+                    cb = lambda: termux_env.set_keyboard_key(False)  # noqa: E731
+                    self._termux_keys_atexit_cb = cb
+                    atexit.register(cb)
 
     def _termux_keys_reinstall(self) -> None:
-        if not self._keyboard_key_installed:
-            return
-        self._macro_commands = termux_env.extra_key_macros()
-        termux_env.set_keyboard_key(True)
+        with self._termux_keys_lock:
+            if self._termux_keys_stopped or not self._keyboard_key_installed:
+                return
+            self._macro_commands = termux_env.extra_key_macros()
+            termux_env.set_keyboard_key(True)
 
     def _termux_keys_stop(self) -> None:
-        if self._keyboard_key_installed:
-            self._keyboard_key_installed = False
-            termux_env.set_keyboard_key(False)
+        with self._termux_keys_lock:
+            self._termux_keys_stopped = True
+            if self._termux_keys_atexit_cb is not None:
+                atexit.unregister(self._termux_keys_atexit_cb)
+                self._termux_keys_atexit_cb = None
+            if self._keyboard_key_installed:
+                self._keyboard_key_installed = False
+                termux_env.set_keyboard_key(False)
 
     # -- macros --------------------------------------------------------------
     def _termux_macro_enabled(self) -> bool:
@@ -170,14 +188,19 @@ class TermuxKeysMixin:
             try:
                 rc = self._run_suspended_command(parts, pause=True)
                 self.notify(t("termux.returned", label=command, code=rc))
-            except OSError as exc:
+            except (KeyboardInterrupt, OSError) as exc:
                 self.notify(str(exc), severity="error")
 
     # -- digitação por diálogo nativo ---------------------------------------
     def _keyboard_probably_open(self) -> bool:
         """O Termux encolhe o terminal quando o teclado virtual está aberto."""
+        width = self.size.width
         rows = self.size.height
-        self._max_rows_seen = max(self._max_rows_seen, rows)
+        if width != self._last_termux_width:
+            self._last_termux_width = width
+            self._max_rows_seen = rows
+        else:
+            self._max_rows_seen = max(self._max_rows_seen, rows)
         return rows < self._max_rows_seen * _KEYBOARD_OPEN_RATIO
 
     def on_click(self, event) -> None:
@@ -191,12 +214,18 @@ class TermuxKeysMixin:
         if self._keyboard_probably_open() or not termux_env.has_native_dialog():
             return
         self._native_dialog_active = True
+        is_password = bool(getattr(widget, "password", False))
+        hint = (
+            str(widget.placeholder or "")
+            if is_password
+            else str(widget.value or widget.placeholder or "")
+        )
         self._ask_native_input(
             widget,
             self._input_title(widget),
-            str(widget.value or widget.placeholder or ""),
+            hint,
             getattr(widget, "type", "text") == "integer",
-            bool(getattr(widget, "password", False)),
+            is_password,
         )
 
     @staticmethod

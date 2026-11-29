@@ -1099,3 +1099,212 @@ def test_runtime_subdirectory_link_is_rejected(monkeypatch, tmp_path):
             bridge._ensure_directories()
     finally:
         shutdown_executor(bridge)
+
+
+def test_inbox_sort_skips_symlink_and_oversized_without_reading(monkeypatch, tmp_path):
+    camera = CameraSource(id=new_id(), name="Sala", url="rtsp://private/live")
+    bridge, _ = make_bridge(tmp_path, camera)
+    link_cmd = bridge.inbox_dir / f"{new_id()}.json"
+    link_cmd.write_text("{}")
+    big_cmd = bridge.inbox_dir / f"{new_id()}.json"
+    big_cmd.write_bytes(b"x" * (65 * 1024))
+    valid = command("refresh", camera_id=camera.id)
+    valid_path = put_command(bridge, valid)
+
+    read_paths = []
+    import varedura.camera_bridge as cb
+
+    orig_read = cb._read_json
+    orig_link_like = cb._is_link_like
+    monkeypatch.setattr(cb, "_is_link_like", lambda p: p == link_cmd or orig_link_like(p))
+    monkeypatch.setattr(
+        cb,
+        "_read_json",
+        lambda p: (read_paths.append(p), orig_read(p))[1],
+    )
+    try:
+        bridge.process_commands()
+        assert link_cmd not in read_paths
+        assert big_cmd not in read_paths
+        assert valid_path in read_paths
+        assert not link_cmd.exists()
+        assert not big_cmd.exists()
+    finally:
+        shutdown_executor(bridge)
+
+
+def test_inventory_does_not_create_ghost_camera_for_matched_region(tmp_path):
+    known = {
+        "192.168.1.50": SimpleNamespace(
+            usuario="admin",
+            senha="secret",
+            caminho="/stream1",
+            url="rtsp://admin:secret@192.168.1.50:554/stream1",
+            codec="h264",
+            resolucao="1280x720",
+        )
+    }
+    regions = [
+        SimpleNamespace(
+            rotulo="Garagem",
+            tipo="camera",
+            endereco="192.168.1.50",
+            porta=554,
+            caminho="",
+        )
+    ]
+    sources = load_private_inventory(tmp_path / "state.json", conhecidos=known, regioes=regions)
+    assert len(sources) == 1
+    assert sources[0].name == "Garagem"
+
+
+def test_active_session_json_not_overwritten_by_stale_or_conflicting_start(tmp_path):
+    cam1 = CameraSource(id=new_id(), name="Cam1", url="rtsp://private/1")
+    cam2 = CameraSource(id=new_id(), name="Cam2", url="rtsp://private/2")
+    bridge, runner = make_bridge(tmp_path, cam1)
+    bridge.cameras[cam2.id] = cam2
+    sid = new_id()
+    try:
+        start = command("start", camera_id=cam1.id, session_id=sid)
+        put_command(bridge, start)
+        bridge.process_commands()
+
+        # Expired start reusing active sessionId must NOT overwrite session.json
+        expired = command("start", camera_id=cam1.id, session_id=sid)
+        expired["requestedAt"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+        put_command(bridge, expired)
+        bridge.process_commands()
+
+        state = json.loads((bridge.sessions_dir / sid / "session.json").read_text())
+        assert state["status"] == "starting"
+
+        # Duplicate start with same sessionId but different cameraId must be rejected
+        conflict = command("start", camera_id=cam2.id, session_id=sid)
+        put_command(bridge, conflict)
+        bridge.process_commands()
+        ack = json.loads((bridge.outbox_dir / f"{conflict['commandId']}.json").read_text())
+        assert ack["status"] == "rejected"
+        assert ack["errorCode"] == "session_limit_reached"
+        assert runner.start_calls == 1
+    finally:
+        if bridge.active_session:
+            bridge._stop_active("stopped_by_request")
+        shutdown_executor(bridge)
+
+
+def test_capture_snapshot_flags_and_redacted_403_classification(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 1, "", "rtsp://user:stream@cam/video 403 Forbidden")
+
+    monkeypatch.setattr("varedura.camera_bridge.subprocess.run", fake_run)
+    runner = FFmpegRunner("ffmpeg", timeout=2.0)
+    camera = CameraSource(id=new_id(), name="C", url="rtsp://user:stream@cam/video")
+    res = runner.capture_snapshot(camera, tmp_path / "out.jpg")
+    args, kwargs = calls[0]
+    assert "-timeout" in args and args[args.index("-timeout") + 1] == "2000000"
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert res.status == "auth_required"
+
+    # URL containing "stream" / "video" must not misclassify an unexpected failure
+    res2 = FFmpegRunner._capture_failure("Error opening rtsp://u:p@10.0.0.1/video/stream: unknown")
+    assert res2.status == "error"
+
+
+def test_shutdown_oserror_still_terminates_process_shuts_executor_and_releases_lock(
+    monkeypatch, tmp_path
+):
+    camera = CameraSource(id=new_id(), name="Sala", url="rtsp://private/live")
+    runner = FakeRunner()
+    bridge = CameraBridge(
+        tmp_path / "runtime" / "cameras",
+        state_path=tmp_path / "state.json",
+        ffmpeg_runner=runner,
+        inventory_loader=lambda: [camera],
+    )
+    bridge.acquire_lock()
+    try:
+        bridge.refresh_inventory()
+        sid = new_id()
+        put_command(bridge, command("start", camera_id=camera.id, session_id=sid))
+        bridge.process_commands()
+        monkeypatch.setattr(
+            bridge,
+            "_write_session",
+            lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        bridge.request_stop()
+        # Simulate run()'s shutdown cleanup
+        try:
+            if bridge.active_session is not None:
+                bridge._stop_active("stopped_by_request")
+        finally:
+            bridge._executor.shutdown(wait=True, cancel_futures=True)
+            bridge.release_lock()
+        assert runner.process.terminated is True
+        assert not bridge.lock_path.exists()
+    finally:
+        bridge._executor.shutdown(wait=True, cancel_futures=True)
+
+
+def test_schedule_snapshots_works_at_low_uptime_and_refresh_clears_timestamp(
+    monkeypatch, tmp_path
+):
+    import varedura.camera_bridge as cb
+
+    camera = CameraSource(id=new_id(), name="Sala", url="rtsp://private/live")
+    bridge, runner = make_bridge(tmp_path, camera)
+    bridge.snapshot_interval = 30.0
+    monkeypatch.setattr(cb.time, "monotonic", lambda: 5.0)
+    try:
+        bridge._schedule_snapshots()
+        for fut in list(bridge._snapshot_futures):
+            fut.result(timeout=2)
+        bridge._harvest_snapshots()
+        assert runner.capture_calls == 1
+
+        req = command("refresh", camera_id=camera.id)
+        put_command(bridge, req)
+        bridge.process_commands()
+        assert camera.id not in bridge._last_snapshot_attempt
+        bridge._schedule_snapshots()
+        for fut in list(bridge._snapshot_futures):
+            fut.result(timeout=2)
+        bridge._harvest_snapshots()
+        assert runner.capture_calls == 2
+    finally:
+        shutdown_executor(bridge)
+
+
+def test_positive_float_rejects_non_finite_and_acquire_lock_handles_permission_error(
+    monkeypatch, tmp_path
+):
+    import argparse
+    import varedura.camera_bridge as cb
+
+    for bad in ("nan", "inf", "-inf", "0", "-1"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            cb._positive_float(bad)
+
+    camera = CameraSource(id=new_id(), name="Sala", url="rtsp://private/live")
+    bridge, _ = make_bridge(tmp_path, camera)
+    attempts = {"n": 0}
+    orig_open = cb.os.open
+
+    def flaky_open(path, flags, mode=0o777):
+        if path == bridge.lock_path and attempts["n"] == 0:
+            attempts["n"] += 1
+            raise PermissionError("delete pending")
+        return orig_open(path, flags, mode)
+
+    monkeypatch.setattr(cb.os, "open", flaky_open)
+    try:
+        bridge.acquire_lock()
+        assert bridge._lock_owned is True
+    finally:
+        bridge.release_lock()
+        shutdown_executor(bridge)

@@ -146,3 +146,31 @@ def test_get_system_network_stats_falls_back_to_proc(monkeypatch):
     assert stats["memoria_percent"] == 62.5
     assert stats["memoria_usada_gb"] == 5.0
     assert stats["memoria_total_gb"] == 8.0
+
+
+def test_get_listening_ports_keeps_distinct_bind_ips_for_same_pid_and_port(monkeypatch):
+    conns = [
+        _conn(8080, 10, psutil.CONN_LISTEN, socket.SOCK_STREAM, ip="127.0.0.1"),
+        _conn(8080, 10, psutil.CONN_LISTEN, socket.SOCK_STREAM, ip="0.0.0.0"),
+        _conn(8080, 10, psutil.CONN_LISTEN, socket.SOCK_STREAM, ip="::"),
+    ]
+    monkeypatch.setattr(ps.psutil, "net_connections", lambda kind="inet": conns)
+    _patch_processes(monkeypatch, {10: "python"})
+
+    tcp, _udp, _est = ps.get_listening_ports()
+    assert len(tcp) == 3
+    assert {entry.endereco for entry in tcp} == {"127.0.0.1", "Todas", "::"}
+
+
+def test_search_port_includes_none_and_zero_pid_sockets(monkeypatch):
+    conns = [
+        _conn(445, None, psutil.CONN_LISTEN, socket.SOCK_STREAM, ip="0.0.0.0"),
+        _conn(445, 0, psutil.CONN_LISTEN, socket.SOCK_STREAM, ip="0.0.0.0"),
+    ]
+    monkeypatch.setattr(ps.psutil, "net_connections", lambda kind="inet": conns)
+    _patch_processes(monkeypatch, {0: "System"})
+
+    found = ps.search_port(445)
+    assert len(found) == 2
+    assert found[0]["pid"] is None and found[0]["nome"] == "N/A"
+    assert found[1]["pid"] == 0 and found[1]["nome"] == "System"

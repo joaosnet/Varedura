@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -69,10 +70,30 @@ class CredencialIP:
 # --------------------------------------------------------------------------
 
 def _salvar_json(caminho: Path, dados: dict) -> None:
-    """Grava JSON de forma atômica (tmp + os.replace)."""
-    tmp = caminho.with_suffix(caminho.suffix + ".tmp")
-    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, caminho)
+    """Grava JSON de forma atômica (tempfile único + os.replace com retry)."""
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        dir=caminho.parent,
+        prefix=f".{caminho.name}.",
+        suffix=".tmp",
+    )
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(dados, stream, ensure_ascii=False, indent=2)
+        for attempt in range(1, 6):
+            try:
+                os.replace(tmp, caminho)
+                return
+            except (PermissionError, OSError):
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * attempt)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -85,12 +106,29 @@ def carregar_vault() -> list[Par]:
         return []
     try:
         dados = json.loads(ARQUIVO_VAULT.read_text(encoding="utf-8"))
-        pares = [Par(p["usuario"], p.get("senha", "")) for p in dados.get("pares", [])]
-        _log.info("Vault carregado: %d par(es)", len(pares))
-        return pares
-    except (json.JSONDecodeError, OSError, KeyError, TypeError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         _log.warning("Falha ao ler vault (%s): %s", ARQUIVO_VAULT, exc)
         return []
+
+    if not isinstance(dados, dict):
+        _log.warning("Formato inválido no vault (%s): esperado dict", ARQUIVO_VAULT)
+        return []
+    bruto = dados.get("pares", [])
+    if not isinstance(bruto, list):
+        _log.warning("Campo 'pares' inválido no vault (%s)", ARQUIVO_VAULT)
+        return []
+
+    pares: list[Par] = []
+    for item in bruto:
+        if not isinstance(item, dict):
+            continue
+        usuario = item.get("usuario")
+        senha = item.get("senha", "")
+        if not isinstance(usuario, str) or not isinstance(senha, str):
+            continue
+        pares.append(Par(usuario, senha))
+    _log.info("Vault carregado: %d par(es)", len(pares))
+    return pares
 
 
 def salvar_vault(pares: list[Par]) -> None:
@@ -155,14 +193,49 @@ def carregar_conhecidos() -> dict[str, CredencialIP]:
         return {}
     try:
         dados = json.loads(ARQUIVO_CONHECIDOS.read_text(encoding="utf-8"))
-        mapa = {
-            ip: CredencialIP(**cred) for ip, cred in dados.get("ips", {}).items()
-        }
-        _log.info("IPs conhecidos carregados: %d", len(mapa))
-        return mapa
-    except (json.JSONDecodeError, OSError, TypeError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         _log.warning("Falha ao ler ips conhecidos (%s): %s", ARQUIVO_CONHECIDOS, exc)
         return {}
+
+    if not isinstance(dados, dict):
+        _log.warning("Formato inválido em ips conhecidos (%s): esperado dict", ARQUIVO_CONHECIDOS)
+        return {}
+    bruto = dados.get("ips", {})
+    if not isinstance(bruto, dict):
+        _log.warning("Campo 'ips' inválido em %s", ARQUIVO_CONHECIDOS)
+        return {}
+
+    mapa: dict[str, CredencialIP] = {}
+    for ip, cred in bruto.items():
+        if not isinstance(ip, str) or not isinstance(cred, dict):
+            continue
+        usuario = cred.get("usuario")
+        senha = cred.get("senha", "")
+        caminho = cred.get("caminho")
+        url = cred.get("url")
+        if (
+            not isinstance(usuario, str)
+            or not isinstance(senha, str)
+            or not isinstance(caminho, str)
+            or not isinstance(url, str)
+        ):
+            continue
+        codec = cred.get("codec")
+        if codec is not None and not isinstance(codec, str):
+            codec = None
+        resolucao = cred.get("resolucao", "—")
+        atualizado_em = cred.get("atualizado_em", "")
+        mapa[ip] = CredencialIP(
+            usuario=usuario,
+            senha=senha,
+            caminho=caminho,
+            url=url,
+            codec=codec,
+            resolucao=resolucao if isinstance(resolucao, str) else "—",
+            atualizado_em=atualizado_em if isinstance(atualizado_em, str) else "",
+        )
+    _log.info("IPs conhecidos carregados: %d", len(mapa))
+    return mapa
 
 
 def salvar_conhecidos(mapa: dict[str, CredencialIP]) -> None:
@@ -198,9 +271,11 @@ def _so_path(url: str) -> str:
 
 def _promover_caminho(candidatos: list[str], caminho: str | None) -> None:
     """Move um caminho conhecido para o início da lista de tentativas."""
-    if caminho and caminho in candidatos:
+    if not caminho:
+        return
+    if caminho in candidatos:
         candidatos.remove(caminho)
-        candidatos.insert(0, caminho)
+    candidatos.insert(0, caminho)
 
 
 def resolver_ip(

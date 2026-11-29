@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -46,9 +48,29 @@ class Regiao:
 
 
 def _salvar_json(caminho: Path, dados: dict) -> None:
-    tmp = caminho.with_suffix(caminho.suffix + ".tmp")
-    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, caminho)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        dir=caminho.parent,
+        prefix=f".{caminho.name}.",
+        suffix=".tmp",
+    )
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(dados, stream, ensure_ascii=False, indent=2)
+        for attempt in range(1, 6):
+            try:
+                os.replace(tmp, caminho)
+                return
+            except (PermissionError, OSError):
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * attempt)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def carregar_regioes() -> list[Regiao]:
@@ -57,21 +79,48 @@ def carregar_regioes() -> list[Regiao]:
         return []
     try:
         dados = json.loads(ARQUIVO_REGIOES.read_text(encoding="utf-8"))
-        regioes = [
-            Regiao(
-                rotulo=r["rotulo"],
-                tipo=r.get("tipo", TIPO_REDE),
-                endereco=r["endereco"],
-                porta=int(r.get("porta", 554)),
-                caminho=r.get("caminho", ""),
-            )
-            for r in dados.get("regioes", [])
-        ]
-        _log.info("Regiões carregadas: %d", len(regioes))
-        return regioes
-    except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         _log.warning("Falha ao ler regiões (%s): %s", ARQUIVO_REGIOES, exc)
         return []
+
+    if not isinstance(dados, dict):
+        _log.warning("Formato inválido em regiões (%s): esperado dict", ARQUIVO_REGIOES)
+        return []
+    bruto = dados.get("regioes", [])
+    if not isinstance(bruto, list):
+        _log.warning("Campo 'regioes' inválido em %s", ARQUIVO_REGIOES)
+        return []
+
+    regioes: list[Regiao] = []
+    for item in bruto:
+        if not isinstance(item, dict):
+            continue
+        rotulo = item.get("rotulo")
+        endereco = item.get("endereco")
+        tipo = item.get("tipo", TIPO_REDE)
+        caminho = item.get("caminho", "")
+        if not isinstance(rotulo, str) or not isinstance(endereco, str):
+            continue
+        if not isinstance(tipo, str) or not isinstance(caminho, str):
+            continue
+        try:
+            porta_raw = item.get("porta", 554)
+            if isinstance(porta_raw, bool):
+                continue
+            porta = int(porta_raw)
+        except (TypeError, ValueError):
+            continue
+        regioes.append(
+            Regiao(
+                rotulo=rotulo,
+                tipo=tipo,
+                endereco=endereco,
+                porta=porta,
+                caminho=caminho,
+            )
+        )
+    _log.info("Regiões carregadas: %d", len(regioes))
+    return regioes
 
 
 def salvar_regioes(regioes: list[Regiao]) -> None:

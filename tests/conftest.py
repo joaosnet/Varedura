@@ -12,6 +12,13 @@ def _isolated_plan_storage(monkeypatch, tmp_path_factory):
     from monitor import data_usage
 
     base = tmp_path_factory.mktemp("plan-storage")
+
+    # Idioma: nenhum teste lê ou grava a preferência real do usuário, e todos
+    # começam em português (quem precisa de inglês troca dentro do teste).
+    import i18n
+
+    monkeypatch.setattr(i18n, "_PREFS_FILE", base / "lang.json")
+    i18n.init("pt")
     monkeypatch.setattr(data_usage, "USAGE_FILE", base / "usage.json")
     monkeypatch.setattr(data_usage, "SPEED_HISTORY_FILE", base / "speed.jsonl")
     monkeypatch.setattr(data_usage, "_tracker", None)
@@ -31,6 +38,15 @@ def _isolated_plan_storage(monkeypatch, tmp_path_factory):
     from monitor.plan_profiles import ActiveNetwork
 
     monkeypatch.setattr(netinfo, "detect_active_network", lambda: ActiveNetwork())
+    monkeypatch.setattr(netinfo, "list_network_adapters", lambda: [])
+
+    # Evidências do contrato (amostras de qualidade, quedas e chamados).
+    from monitor import outage_log, tickets
+
+    monkeypatch.setattr(outage_log, "QUALITY_FILE", base / "quality.jsonl")
+    monkeypatch.setattr(outage_log, "OUTAGE_FILE", base / "outages.json")
+    monkeypatch.setattr(outage_log, "_tracker", None)
+    monkeypatch.setattr(tickets, "TICKETS_FILE", base / "tickets.json")
 
     # Nunca altera o ~/.termux/termux.properties real nem abre diálogos nativos.
     from varedura import termux_env

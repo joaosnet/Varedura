@@ -18,6 +18,9 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 
 _VALID_MODES = frozenset({"suspend", "suspend_pause", "background", "action"})
 
@@ -473,21 +476,28 @@ def _collect_battery(telemetry: AndroidTelemetry) -> None:
 
 def read_mobile_data_bytes() -> int | None:
     """Total RX+TX de dados móveis desde o boot, ou None se indisponível."""
-    if not Path("/proc/net/dev").exists():
+    raw = _read_text_optional(Path("/proc/net/dev"))
+    if not raw:
         return None
     telemetry = AndroidTelemetry()
-    _collect_proc_net_dev(telemetry)
+    if not _collect_proc_net_dev(telemetry, raw=raw):
+        return None
     return telemetry.mobile_rx_bytes + telemetry.mobile_tx_bytes
 
 
-def _collect_proc_net_dev(telemetry: AndroidTelemetry) -> None:
-    raw = _read_text_optional(Path("/proc/net/dev"))
+def _collect_proc_net_dev(
+    telemetry: AndroidTelemetry, *, raw: str | None = None
+) -> bool:
+    """Parse /proc/net/dev counters and return True if a mobile iface was found."""
+    if raw is None:
+        raw = _read_text_optional(Path("/proc/net/dev"))
     if not raw:
-        return
+        return False
 
     wlan_rx = 0
     wlan_tx = 0
     found_wlan0 = False
+    found_mobile = False
     for line in raw.splitlines():
         if ":" not in line:
             continue
@@ -512,10 +522,12 @@ def _collect_proc_net_dev(telemetry: AndroidTelemetry) -> None:
         elif iface.startswith(("rmnet", "ccmni")):
             telemetry.mobile_rx_bytes += rx
             telemetry.mobile_tx_bytes += tx
+            found_mobile = True
 
     if not found_wlan0 and (wlan_rx or wlan_tx):
         telemetry.rx_bytes = wlan_rx
         telemetry.tx_bytes = wlan_tx
+    return found_mobile
 
 
 def _collect_ips(telemetry: AndroidTelemetry) -> None:
@@ -654,21 +666,52 @@ def collect_android_telemetry() -> AndroidTelemetry:
     return telemetry
 
 
-def _pid_file_alive(pid_path: Path) -> bool:
-    raw = _read_text_optional(pid_path)
-    if not raw or not raw.isdigit():
-        return False
-    pid = int(raw)
+def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     proc_dir = Path(f"/proc/{pid}")
     if Path("/proc").is_dir():
-        return proc_dir.exists()
+        if not proc_dir.exists():
+            return False
+        stat_raw = _read_text_optional(proc_dir / "stat")
+        if stat_raw:
+            rparen = stat_raw.rfind(")")
+            if rparen != -1:
+                after = stat_raw[rparen + 1 :].lstrip()
+                if after and after[0] in {"Z", "X"}:
+                    return False
+        return True
     try:
         os.kill(pid, 0)
         return True
     except OSError:
         return False
+
+
+def _pid_file_alive(pid_path: Path) -> bool:
+    raw = _read_text_optional(pid_path)
+    if not raw or not raw.isdigit():
+        return False
+    return _pid_is_alive(int(raw))
+
+
+def _wait_process_gone(
+    *,
+    pid: int | None = None,
+    pattern: str | None = None,
+    full: bool = False,
+    timeout: float = 0.5,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        alive = False
+        if pid is not None and _pid_is_alive(pid):
+            alive = True
+        elif pattern is not None and _pgrep_active(pattern, full=full):
+            alive = True
+        if not alive:
+            return
+        time.sleep(0.05)
 
 
 def _pgrep_active(pattern: str, *, full: bool = False) -> bool:
@@ -771,12 +814,17 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
             return _run_service_cmd([exe])
         pkill = shutil.which("pkill")
         if pkill:
-            return _run_service_cmd([pkill, "-x", "sshd"])
+            ok, msg = _run_service_cmd([pkill, "-x", "sshd"])
+            if ok:
+                _wait_process_gone(pattern="sshd")
+            return ok, msg
         pid_file = get_termux_prefix() / "var" / "run" / "sshd.pid"
         raw = _read_text_optional(pid_file)
         if raw and raw.isdigit():
+            pid = int(raw)
             try:
-                os.kill(int(raw), signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
+                _wait_process_gone(pid=pid)
                 return True, "sshd stopped"
             except OSError as exc:
                 return False, str(exc)
@@ -790,12 +838,17 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
             return _run_service_cmd([exe])
         pkill = shutil.which("pkill")
         if pkill:
-            return _run_service_cmd([pkill, "-x", "crond"])
+            ok, msg = _run_service_cmd([pkill, "-x", "crond"])
+            if ok:
+                _wait_process_gone(pattern="crond")
+            return ok, msg
         pid_file = get_termux_prefix() / "var" / "run" / "crond.pid"
         raw = _read_text_optional(pid_file)
         if raw and raw.isdigit():
+            pid = int(raw)
             try:
-                os.kill(int(raw), signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
+                _wait_process_gone(pid=pid)
                 return True, "crond stopped"
             except OSError as exc:
                 return False, str(exc)
@@ -806,7 +859,18 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
         exe = shutil.which(binary)
         if not exe:
             return False, f"{binary} not found"
-        return _run_service_cmd([exe])
+        ok, msg = _run_service_cmd([exe])
+        if ok:
+            wake_lock_file = get_termux_prefix() / "var" / "run" / "termux-wake-lock"
+            try:
+                if enable:
+                    wake_lock_file.parent.mkdir(parents=True, exist_ok=True)
+                    wake_lock_file.write_text("1\n", encoding="utf-8")
+                else:
+                    wake_lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return ok, msg
 
     if service_id == "claro_daemon":
         claro_dir = Path.home() / ".claro_suite"
@@ -822,7 +886,14 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    close_fds=True,
                 )
+                if callable(getattr(proc, "wait", None)):
+                    threading.Thread(
+                        target=proc.wait,
+                        name="claro-daemon-reaper",
+                        daemon=True,
+                    ).start()
                 try:
                     pid_file.write_text(str(proc.pid), encoding="utf-8")
                 except OSError:
@@ -832,8 +903,10 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
                 return False, str(exc)
         raw_pid = _read_text_optional(pid_file)
         if raw_pid and raw_pid.isdigit():
+            pid = int(raw_pid)
             try:
-                os.kill(int(raw_pid), signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
+                _wait_process_gone(pid=pid)
                 pid_file.unlink(missing_ok=True)
                 return True, "claro_daemon stopped"
             except OSError:
@@ -841,6 +914,7 @@ def toggle_termux_service(service_id: str, enable: bool) -> tuple[bool, str]:
         if pkill := shutil.which("pkill"):
             ok, msg = _run_service_cmd([pkill, "-f", "claro_monitor.py"])
             if ok:
+                _wait_process_gone(pattern="claro_monitor.py", full=True)
                 pid_file.unlink(missing_ok=True)
             return ok, msg
         return False, "Cannot stop claro_daemon"
@@ -1054,11 +1128,23 @@ def set_keyboard_key(
         return False
     prefix = _EXTRA_KEYS_LINE.match(lines[index]).group(1)
     lines[index] = prefix + json.dumps(cleaned)
+    tmp_path: Path | None = None
     try:
-        tmp = target.with_name(target.name + ".varedura-tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, target)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=target.name + ".",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, target)
     except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
     if reload and shutil.which("termux-reload-settings"):
         try:

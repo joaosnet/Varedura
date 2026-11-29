@@ -200,7 +200,7 @@ class ZoneIntrusionRule(GeometricRule):
                 continue
 
             if point_in_polygon(det.centroid, self.polygon):
-                track_id = det.track_id or -1
+                track_id = det.track_id if det.track_id is not None else -1
                 active_tracks.add(track_id)
 
                 if track_id not in self._zone_entry:
@@ -257,7 +257,7 @@ class LoiteringRule(GeometricRule):
             if self.target_classes and det.class_name not in self.target_classes:
                 continue
 
-            track_id = det.track_id or -1
+            track_id = det.track_id if det.track_id is not None else -1
             active_tracks.add(track_id)
 
             if track_id not in self._first_seen:

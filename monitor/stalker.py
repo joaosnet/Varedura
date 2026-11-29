@@ -156,6 +156,7 @@ def set_contract(profile, network=None) -> None:
             "velocidade_down_mbps",
             "velocidade_up_mbps",
             "telefone_operadora",
+            "whatsapp_operadora",
             "email_operadora",
             "tipo",
             "perfil_id",
@@ -168,6 +169,7 @@ def set_contract(profile, network=None) -> None:
     contract_info.velocidade_down_mbps = float(profile.down_mbps)
     contract_info.velocidade_up_mbps = float(profile.up_mbps)
     contract_info.telefone_operadora = profile.telefone
+    contract_info.whatsapp_operadora = getattr(profile, "whatsapp", "")
     contract_info.email_operadora = profile.email
     contract_info.tipo = str(getattr(profile.kind, "value", profile.kind))
     contract_info.perfil_id = profile.id
@@ -180,13 +182,16 @@ def _pct_of(value: float, reference: float) -> float:
 
 
 # Dados extras do laudo fornecidos por quem dispara a exportação (TUI):
-# ``target_rows`` (latência por destino) e ``usage_bytes`` (franquia medida).
+# ``target_rows``, ``usage_bytes``, ``has_data``, ``link_mbps``,
+# ``session_samples``, ``network_kind``, ``consumer_name``, ``consumer_document``.
 _report_context: dict = {}
+_context_lock = threading.Lock()
 
 
 def set_report_context(**values) -> None:
-    _report_context.clear()
-    _report_context.update(values)
+    with _context_lock:
+        _report_context.clear()
+        _report_context.update(values)
 
 # Histórico completo para relatório (sem limite de tamanho)
 # Armazena TODAS as medições desde o início do teste
@@ -739,124 +744,69 @@ def prompt_export_report(simulated_choice: str | None = None) -> str:
 # --- Estado de Exportação em Background ---
 _export_status = {"running": False, "message": None, "completed": False, "path": None}
 _export_lock = threading.Lock()
+_export_done_event = threading.Event()
+_export_done_event.set()
 
 
-def _draw_text_page(pdf, plt, colors, title: str, sections: list) -> None:
-    """Página de texto no mesmo estilo do laudo: ``[(subtítulo, [linhas])]``."""
-    azul_gov, _azul, _cinza = colors
-    fig = plt.figure(figsize=(8.5, 11), facecolor="white")
-    ax = fig.add_subplot(111)
-    ax.axis("off")
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.add_patch(
-        plt.Rectangle((0, 0.92), 1, 0.08, facecolor=azul_gov, transform=ax.transAxes)
-    )
-    ax.text(0.5, 0.96, title, ha="center", va="center", fontsize=14,
-            color="white", fontweight="bold", transform=ax.transAxes)
-    y = 0.87
-    for heading, lines in sections:
-        ax.text(0.08, y, heading, ha="left", va="center", fontsize=11,
-                color=azul_gov, fontweight="bold", transform=ax.transAxes)
-        y -= 0.035
-        for line in lines:
-            if y < 0.07:
-                break
-            ax.text(0.08, y, line, ha="left", va="center", fontsize=9,
-                    color="#333333", family="monospace", transform=ax.transAxes)
-            y -= 0.024
-        y -= 0.02
-    ax.add_patch(
-        plt.Rectangle((0, 0), 1, 0.04, facecolor=azul_gov, transform=ax.transAxes)
-    )
-    ax.text(0.5, 0.02, "Varedura - laudo elaborado pelo consumidor", ha="center",
-            va="center", fontsize=7, color="white", transform=ax.transAxes)
-    pdf.savefig(fig, dpi=150, facecolor="white")
-    plt.close(fig)
-
-
-def _quota_lines() -> list[str]:
-    """Linhas da seção de franquia para o perfil ativo (vazio se não houver)."""
+def _has_persisted_evidence() -> bool:
+    """Verifica se há evidência persistida para o perfil ativo antes de recusar exportação."""
     profile = contract_info.perfil
-    if profile is None or not getattr(profile, "has_quota", False):
-        return []
-    from monitor.plan_profiles import quota_status
+    if profile is not None and getattr(profile, "has_quota", False):
+        return True
+    try:
+        from monitor.contract_compliance import evidence_window
+        from monitor.data_usage import samples_for_report
+        from monitor.outage_log import load_outages, load_quality_samples
+        from monitor.tickets import load_tickets
 
-    measured = _report_context.get("usage_bytes")
-    if measured is None:
-        try:
-            from monitor.data_usage import get_usage_tracker
-
-            measured = get_usage_tracker().cycle_bytes(profile)
-        except Exception:
-            measured = 0
-    status = quota_status(profile, int(measured or 0))
-    cycle = status.cycle
-    lines = [
-        f"Franquia do plano:      {status.quota_gb:.2f} GB",
-        f"Consumido no ciclo:     {status.used_gb:.2f} GB ({status.used_pct:.1f}%)",
-        f"Restante:               {status.remaining_gb:.2f} GB",
-        f"Ciclo:                  {cycle.start.strftime('%d/%m/%Y')} a "
-        f"{(cycle.end - datetime.timedelta(days=1)).strftime('%d/%m/%Y')} "
-        f"({status.days_left} dia(s) restante(s))",
-    ]
-    if status.projected_gb is not None:
-        lines.append(
-            f"Projeção ao fim do ciclo: {status.projected_gb:.2f} GB"
-            + (" - ACIMA da franquia" if status.will_exceed else "")
-        )
-    if status.exceeded:
-        lines.append("SITUAÇÃO: franquia esgotada no ciclo.")
-    lines += [
-        "",
-        f"Medido pelo aparelho: {int(measured or 0) / 1024**3:.2f} GB"
-        f" | Ajuste informado: {profile.used_offset_gb:.2f} GB",
-        "Fonte: contadores de dados móveis do Android (rmnet/ccmni).",
-        "O consumo entre um reboot e a leitura anterior não é contado;",
-        "confira com o extrato da operadora.",
-    ]
-    return lines
+        now = datetime.datetime.now()
+        start, _end = evidence_window(profile, now)
+        with _context_lock:
+            session_samples = list(_report_context.get("session_samples") or ())
+        if samples_for_report(profile, session_samples, now=now):
+            return True
+        if load_quality_samples(
+            profile_id=profile.id if profile is not None else None,
+            since=start,
+        ):
+            return True
+        if load_outages(
+            profile_id=profile.id if profile is not None else None,
+            since=start,
+            now=now,
+        ):
+            return True
+        if profile is not None and load_tickets(profile_id=profile.id, since=start):
+            return True
+    except Exception:
+        pass
+    return False
 
 
-def _draw_extra_pages(pdf, plt, azul_gov, azul, cinza) -> None:
-    sections = []
-    quota = _quota_lines()
-    if quota:
-        sections.append(("FRANQUIA DE DADOS", quota))
-    rows = _report_context.get("target_rows") or []
-    if rows:
-        header = f"{'Destino':<28}{'Amostras':>9}{'Mín':>9}{'Média':>9}{'Máx':>9}{'Perda':>8}"
-        body = [
-            f"{str(label)[:27]:<28}{count:>9}{minimum:>9}{average:>9}{maximum:>9}{loss:>8}"
-            for label, count, minimum, average, maximum, loss in rows[:24]
-        ]
-        sections.append(("LATÊNCIA POR DESTINO (ms)", [header, *body]))
-    if sections:
-        _draw_text_page(
-            pdf,
-            plt,
-            (azul_gov, azul, cinza),
-            " E ".join(heading.split(" (")[0] for heading, _lines in sections),
-            sections,
-        )
-
-
-def _generate_combined_pdf_worker(full_history: bool = False):
-    """Worker que gera o PDF formal completo em background.
-
-    Args:
-        full_history: Se True, força exportar todo o histórico (pode consumir muita memória).
-    """
+def _generate_combined_pdf_worker(
+    full_history: bool = False,
+    output_dir: str | os.PathLike | None = None,
+):
+    """Worker que gera os CSVs e o laudo PDF completo em background."""
     global _export_status
 
+    pdf_temp_path = ""
     try:
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        os.makedirs("exports", exist_ok=True)
+        from pathlib import Path
 
-        pdf_filename = f"exports/relatorio_formal_{timestamp}.pdf"
-        pdf_temp = pdf_filename + ".tmp"
-        csv_ping_filename = f"exports/ping_history_{timestamp}.csv"
-        csv_speed_filename = f"exports/speed_history_{timestamp}.csv"
+        out_dir = (Path(output_dir) if output_dir else Path("exports")).absolute()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.datetime.now()
+        timestamp = now.strftime("%Y%m%d_%H%M%S")
+
+        pdf_path = out_dir / f"relatorio_formal_{timestamp}.pdf"
+        pdf_temp = out_dir / f"relatorio_formal_{timestamp}.pdf.tmp"
+        pdf_temp_path = str(pdf_temp)
+        csv_ping_filename = str(out_dir / f"ping_history_{timestamp}.csv")
+        csv_speed_filename = str(out_dir / f"speed_history_{timestamp}.csv")
+
+        with _context_lock:
+            ctx = dict(_report_context)
 
         # Snapshot consistente do histórico (thread-safe) ao invés do limitado
         _ping_snapshot = snapshot_ping_history()
@@ -870,6 +820,7 @@ def _generate_combined_pdf_worker(full_history: bool = False):
                 )
             ]
         )
+        ping_total_count = len(ping_data)
 
         # Determinar se usaremos o histórico completo
         use_full = full_history or getattr(config, "allow_full_history_export", False)
@@ -880,7 +831,7 @@ def _generate_combined_pdf_worker(full_history: bool = False):
             step = max(1, len(ping_data) // MAX_PTS)
             ping_data = ping_data[::step]
 
-        # Exportar CSVs primeiro (histórico completo)
+        # Exportar CSVs primeiro (histórico completo/amostrado)
         try:
             with open(csv_ping_filename, "w", encoding="utf-8") as f:
                 f.write("timestamp,local_ms,external_ms,status_local,status_externo\n")
@@ -904,14 +855,15 @@ def _generate_combined_pdf_worker(full_history: bool = False):
         except Exception:
             pass
 
-        # CSV de Velocidade
-        from types import SimpleNamespace
-
-        from monitor.data_usage import samples_for_report
-        from monitor.plan_profiles import SpeedSample
+        from monitor.contract_compliance import reference_for
+        from monitor.contract_view import build_contract_panel, build_report
+        from monitor.data_usage import get_usage_tracker, samples_for_report
+        from monitor.netinfo import list_network_adapters
+        from monitor.plan_profiles import SpeedSample, quota_status
 
         _live = get_speed_tester().stats
         _live_providers = list(getattr(_live, "history_providers", []))
+        _session_net_kind = str(ctx.get("network_kind") or "")
         _session = [
             SpeedSample(
                 timestamp=ts,
@@ -919,6 +871,7 @@ def _generate_combined_pdf_worker(full_history: bool = False):
                 up_mbps=up,
                 provider=_live_providers[i] if i < len(_live_providers) else "",
                 profile_id=contract_info.perfil_id,
+                network_kind=_session_net_kind,
             )
             for i, (ts, down, up) in enumerate(
                 zip(
@@ -928,43 +881,38 @@ def _generate_combined_pdf_worker(full_history: bool = False):
                 )
             )
         ]
-        # Medições do plano ativo no ciclo/últimos 30 dias + as desta sessão.
-        speed_samples = samples_for_report(contract_info.perfil, _session)
+        # Preservar também session_samples já injetados via set_report_context
+        extra_session = list(ctx.get("session_samples") or ())
+        combined_session = [*extra_session, *_session]
+        speed_samples = samples_for_report(
+            contract_info.perfil, combined_session, now=now
+        )
         if contract_info.perfil is None:
             speed_samples = [s for s in speed_samples if not s.profile_id]
-        stats = SimpleNamespace(
-            timestamps=[s.timestamp for s in speed_samples],
-            history_down=[s.down_mbps for s in speed_samples],
-            history_up=[s.up_mbps for s in speed_samples],
-            history_providers=[s.provider or "N/A" for s in speed_samples],
-            test_count=len(speed_samples),
-        )
-        has_speed_ref = bool(
-            contract_info.velocidade_down_mbps or contract_info.velocidade_up_mbps
-        )
-        is_mobile = contract_info.tipo == "mobile"
-        pct_medio = contract_info.percentual_medio_anatel
-        pct_inst = contract_info.percentual_instantaneo_anatel
 
-        # Copiar históricos para evitar mutações e reduzir se muito grandes
-        speed_ts = list(stats.timestamps)
-        speed_down = list(stats.history_down)
-        speed_up = list(stats.history_up)
-        if len(speed_ts) > MAX_PTS:
-            step = max(1, len(speed_ts) // MAX_PTS)
-            speed_ts = speed_ts[::step]
-            speed_down = speed_down[::step]
-            speed_up = speed_up[::step]
+        _preset, _reference = reference_for(contract_info.perfil)
+        pct_medio = _reference.avg_min_pct
+        pct_inst = _reference.instant_min_pct
 
-        if stats.test_count > 0:
+        with _context_lock:
+            _report_context["session_samples"] = combined_session
+
+        speed_csv_samples = speed_samples
+        if len(speed_csv_samples) > MAX_PTS:
+            step = max(1, len(speed_csv_samples) // MAX_PTS)
+            speed_csv_samples = speed_csv_samples[::step]
+
+        if speed_csv_samples:
             try:
                 with open(csv_speed_filename, "w", encoding="utf-8") as f:
                     f.write(
                         "timestamp,download_mbps,upload_mbps,contrato_down,contrato_up,"
-                        "pct_down,pct_up,status_ref_media,status_ref_instantanea\n"
+                        "pct_down,pct_up,status_ref_media,status_ref_instantanea,meio\n"
                     )
-                    for ts, down, up in zip(speed_ts, speed_down, speed_up):
-                        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+                    for sample in speed_csv_samples:
+                        ts_str = sample.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                        down = sample.down_mbps
+                        up = sample.up_mbps
                         pct_down = _pct_of(down, contract_info.velocidade_down_mbps)
                         pct_up = _pct_of(up, contract_info.velocidade_up_mbps)
                         _checks = [
@@ -975,7 +923,7 @@ def _generate_combined_pdf_worker(full_history: bool = False):
                             )
                             if ref
                         ]
-                        if not _checks:
+                        if not _checks or not _preset.verdict:
                             status_medio = status_instant = "SEM_REFERENCIA"
                         else:
                             status_medio = (
@@ -987,1579 +935,102 @@ def _generate_combined_pdf_worker(full_history: bool = False):
                         f.write(
                             f"{ts_str},{down:.2f},{up:.2f},"
                             f"{contract_info.velocidade_down_mbps},{contract_info.velocidade_up_mbps},"
-                            f"{pct_down:.1f},{pct_up:.1f},{status_medio},{status_instant}\n"
+                            f"{pct_down:.1f},{pct_up:.1f},{status_medio},{status_instant},"
+                            f"{sample.network_kind or 'desconhecido'}\n"
                         )
             except Exception:
                 pass
 
-        # ======================================================================
-        # GERAR PDF FORMAL COMPLETO - ESTILO OFICIAL ANATEL/GOV.BR
-        # ======================================================================
-        # Importar matplotlib somente após exportar os CSVs, garantindo que falhas
-        # de dependência opcional não impeçam os CSVs.
-        import matplotlib
-
-        matplotlib.use("Agg")  # Backend não-interativo para threads
-        import matplotlib.pyplot as plt
-        import matplotlib.dates as mdates
-        from matplotlib.backends.backend_pdf import PdfPages
-
-        # Cores oficiais inspiradas no gov.br/ANATEL
-        AZUL_GOV = "#071D41"  # Azul escuro gov.br
-        AZUL_ANATEL = "#1351B4"  # Azul ANATEL
-        AMARELO_GOV = "#FFCD07"  # Amarelo destaque
-        CINZA_CLARO = "#F8F8F8"
-
-        with PdfPages(pdf_temp) as pdf:
-            # === PÁGINA 1: CAPA PROFISSIONAL ===
-            fig_capa = plt.figure(figsize=(8.5, 11), facecolor="white")
-            ax_capa = fig_capa.add_subplot(111)
-            ax_capa.axis("off")
-            ax_capa.set_xlim(0, 1)
-            ax_capa.set_ylim(0, 1)
-
-            # Header azul institucional
-            rect_header = plt.Rectangle(
-                (0, 0.85), 1, 0.15, facecolor=AZUL_GOV, transform=ax_capa.transAxes
-            )
-            ax_capa.add_patch(rect_header)
-
-            # Linha amarela decorativa
-            rect_line = plt.Rectangle(
-                (0, 0.84), 1, 0.01, facecolor=AMARELO_GOV, transform=ax_capa.transAxes
-            )
-            ax_capa.add_patch(rect_line)
-
-            # Título principal no header
-            ax_capa.text(
-                0.5,
-                0.93,
-                "LAUDO ELABORADO PELO CONSUMIDOR",
-                ha="center",
-                va="center",
-                fontsize=12,
-                color="white",
-                fontweight="bold",
-                transform=ax_capa.transAxes,
-            )
-            ax_capa.text(
-                0.5,
-                0.88,
-                "VAREDURA",
-                ha="center",
-                va="center",
-                fontsize=24,
-                color="white",
-                fontweight="bold",
-                transform=ax_capa.transAxes,
-            )
-
-            # Data/hora atual
-            now = datetime.datetime.now()
-            data_str = now.strftime("%d/%m/%Y")
-            hora_str = now.strftime("%H:%M:%S")
-
-            # Período do teste
-            if test_session_start:
-                inicio_str = test_session_start.strftime("%d/%m/%Y %H:%M:%S")
-            elif ping_data:
-                inicio_str = ping_data[0][0].strftime("%d/%m/%Y %H:%M:%S")
-            else:
-                inicio_str = "N/A"
-            fim_str = now.strftime("%d/%m/%Y %H:%M:%S")
-
-            # Título do documento
-            ax_capa.text(
-                0.5,
-                0.72,
-                "RELATÓRIO TÉCNICO DE QUALIDADE DE CONEXÃO",
-                ha="center",
-                va="center",
-                fontsize=18,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_capa.transAxes,
-            )
-            ax_capa.text(
-                0.5,
-                0.67,
-                "Serviço Móvel Pessoal (dados móveis)"
-                if is_mobile
-                else "Banda larga fixa (Serviço de Comunicação Multimídia)",
-                ha="center",
-                va="center",
-                fontsize=14,
-                color=AZUL_ANATEL,
-                transform=ax_capa.transAxes,
-            )
-
-            # Box de informações contratuais
-            rect_info = plt.Rectangle(
-                (0.08, 0.35),
-                0.84,
-                0.25,
-                facecolor=CINZA_CLARO,
-                transform=ax_capa.transAxes,
-                linewidth=2,
-                edgecolor=AZUL_ANATEL,
-            )
-            ax_capa.add_patch(rect_info)
-
-            ax_capa.text(
-                0.5,
-                0.57,
-                "DADOS DA PRESTADORA E CONTRATO",
-                ha="center",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_capa.transAxes,
-            )
-
-            info_lines = [
-                f"Prestadora: {contract_info.operadora}",
-                f"Plano: {contract_info.plano}",
-                (
-                    f"Velocidade {'anunciada' if is_mobile else 'contratada'}: {contract_info.velocidade_down_mbps:.0f} Mbps (download) / {contract_info.velocidade_up_mbps:.0f} Mbps (upload)"
-                    if has_speed_ref
-                    else "Velocidade de referência: não informada"
-                ),
-                f"Rede medida: {contract_info.rede or 'não identificada'}",
-                f"Período de Análise: {inicio_str} até {fim_str}",
-                f"Total de Medições: {len(ping_data)} (ping) | {stats.test_count} (velocidade)",
-            ]
-
-            for i, line in enumerate(info_lines):
-                ax_capa.text(
-                    0.5,
-                    0.52 - i * 0.03,
-                    line,
-                    ha="center",
-                    va="center",
-                    fontsize=9,
-                    color="#333333",
-                    transform=ax_capa.transAxes,
-                )
-
-            # Referências legais
-            ax_capa.text(
-                0.5,
-                0.25,
-                "FUNDAMENTAÇÃO LEGAL",
-                ha="center",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_capa.transAxes,
-            )
-
-            legal_lines = [
-                "• Lei nº 8.078/1990 - Código de Defesa do Consumidor",
-                "• Resolução ANATEL nº 765/2023 - Regulamento Geral de Direitos do Consumidor (RGC)",
-                "• Resolução ANATEL nº 717/2019 - Regulamento de Qualidade (RQUAL)",
-                "Documento particular: não é emitido nem validado pela ANATEL.",
-            ]
-
-            for i, line in enumerate(legal_lines):
-                ax_capa.text(
-                    0.5,
-                    0.21 - i * 0.025,
-                    line,
-                    ha="center",
-                    va="center",
-                    fontsize=8,
-                    color="#555555",
-                    transform=ax_capa.transAxes,
-                )
-
-            # Footer
-            rect_footer = plt.Rectangle(
-                (0, 0), 1, 0.06, facecolor=AZUL_GOV, transform=ax_capa.transAxes
-            )
-            ax_capa.add_patch(rect_footer)
-
-            ax_capa.text(
-                0.5,
-                0.03,
-                f"Gerado em: {data_str} às {hora_str} | Medições feitas pelo consumidor com o Varedura",
-                ha="center",
-                va="center",
-                fontsize=8,
-                color="white",
-                transform=ax_capa.transAxes,
-            )
-
-            pdf.savefig(fig_capa, dpi=150, facecolor="white")
-            plt.close(fig_capa)
-
-            # === PÁGINA 2: METODOLOGIA - ESTILO PROFISSIONAL ===
-            fig_met = plt.figure(figsize=(8.5, 11), facecolor="white")
-            ax_met = fig_met.add_subplot(111)
-            ax_met.axis("off")
-            ax_met.set_xlim(0, 1)
-            ax_met.set_ylim(0, 1)
-
-            # Header azul
-            rect_header = plt.Rectangle(
-                (0, 0.92), 1, 0.08, facecolor=AZUL_GOV, transform=ax_met.transAxes
-            )
-            ax_met.add_patch(rect_header)
-            ax_met.text(
-                0.5,
-                0.96,
-                "METODOLOGIA DE AFERIÇÃO",
-                ha="center",
-                va="center",
-                fontsize=14,
-                color="white",
-                fontweight="bold",
-                transform=ax_met.transAxes,
-            )
-
-            # Seção 1: Base Legal
-            ax_met.text(
-                0.08,
-                0.86,
-                "1. PARÂMETROS DE REFERÊNCIA",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_met.transAxes,
-            )
-
-            base_legal = [
-                "Este laudo compara as medições com a velocidade do plano usando os limiares",
-                "dos antigos indicadores SCM4/SCM5 (Res. ANATEL 574/2011), revogados pelo RQUAL",
-                "(Res. 717/2019). São parâmetro técnico de referência, não obrigação vigente:",
-                f"• Velocidade MÉDIA do período: referência de {pct_medio:.0f}% do plano",
-                f"• Velocidade INSTANTÂNEA: referência de {pct_inst:.0f}% em cada medição",
-            ]
-            for i, line in enumerate(base_legal):
-                ax_met.text(
-                    0.08,
-                    0.82 - i * 0.025,
-                    line,
-                    ha="left",
-                    va="center",
-                    fontsize=9,
-                    color="#333333",
-                    transform=ax_met.transAxes,
-                )
-
-            # Seção 2: Procedimento
-            ax_met.text(
-                0.08,
-                0.66,
-                "2. PROCEDIMENTO DE TESTE",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_met.transAxes,
-            )
-
-            procedimento = [
-                f"Rede em que as medições foram feitas: {contract_info.rede or 'não identificada'}",
-                "",
-                (
-                    "• Medições em dados móveis variam com sinal, local e horário"
-                    if is_mobile
-                    else "• Medição por cabo, direto no roteador/ONU, é a mais confiável"
-                ),
-                (
-                    "• A franquia é medida pelos contadores do próprio aparelho"
-                    if is_mobile
-                    else "• Medições via Wi-Fi sofrem influência do ambiente e do aparelho"
-                ),
-                "• Cada teste registra data, hora, servidor e provedor de medição",
-            ]
-            for i, line in enumerate(procedimento):
-                ax_met.text(
-                    0.08,
-                    0.62 - i * 0.025,
-                    line,
-                    ha="left",
-                    va="center",
-                    fontsize=9,
-                    color="#333333",
-                    transform=ax_met.transAxes,
-                )
-
-            # Seção 3: Parâmetros
-            ax_met.text(
-                0.08,
-                0.46,
-                "3. PARÂMETROS DE ANÁLISE",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_met.transAxes,
-            )
-
-            # Box de parâmetros
-            rect_params = plt.Rectangle(
-                (0.08, 0.28),
-                0.84,
-                0.16,
-                facecolor=CINZA_CLARO,
-                transform=ax_met.transAxes,
-                linewidth=1,
-                edgecolor=AZUL_ANATEL,
-            )
-            ax_met.add_patch(rect_params)
-
-            params = [
-                f"Velocidade do plano: {contract_info.velocidade_down_mbps:.0f} Mbps (↓) / {contract_info.velocidade_up_mbps:.0f} Mbps (↑)",
-                f"Referência {pct_medio:.0f}%: {contract_info.velocidade_down_mbps * pct_medio / 100:.0f} Mbps (↓) / {contract_info.velocidade_up_mbps * pct_medio / 100:.0f} Mbps (↑)",
-                f"Referência {pct_inst:.0f}%: {contract_info.velocidade_down_mbps * pct_inst / 100:.0f} Mbps (↓) / {contract_info.velocidade_up_mbps * pct_inst / 100:.0f} Mbps (↑)",
-            ]
-            if not has_speed_ref:
-                params = [
-                    "Plano sem velocidade de referência informada.",
-                    "As velocidades medidas são registradas sem veredito.",
-                ]
-            for i, line in enumerate(params):
-                ax_met.text(
-                    0.5,
-                    0.40 - i * 0.04,
-                    line,
-                    ha="center",
-                    va="center",
-                    fontsize=9,
-                    color="#333333",
-                    transform=ax_met.transAxes,
-                )
-
-            # Seção 4: Pontos de Teste
-            ax_met.text(
-                0.08,
-                0.22,
-                "4. PONTOS DE TESTE",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_met.transAxes,
-            )
-
-            pontos = [
-                f"Gateway Local: {config.gateway_ip}",
-                f"Servidor Externo: {config.external_ip}",
-                f"Limite de Latência: {config.lag_threshold_ms} ms",
-            ]
-            for i, line in enumerate(pontos):
-                ax_met.text(
-                    0.08,
-                    0.18 - i * 0.025,
-                    line,
-                    ha="left",
-                    va="center",
-                    fontsize=9,
-                    color="#333333",
-                    transform=ax_met.transAxes,
-                )
-
-            # Footer
-            rect_footer = plt.Rectangle(
-                (0, 0), 1, 0.04, facecolor=AZUL_GOV, transform=ax_met.transAxes
-            )
-            ax_met.add_patch(rect_footer)
-            ax_met.text(
-                0.5,
-                0.02,
-                "Varedura - laudo elaborado pelo consumidor",
-                ha="center",
-                va="center",
-                fontsize=7,
-                color="white",
-                transform=ax_met.transAxes,
-            )
-
-            pdf.savefig(fig_met, dpi=150, facecolor="white")
-            plt.close(fig_met)
-
-            # === PÁGINAS 3+: TABELA DE MEDIÇÕES DE PING (ESTILO PROFISSIONAL) ===
-            if ping_data:
-                rows_per_page = 35  # Reduzido para caber header/footer
-                total_pages = (len(ping_data) + rows_per_page - 1) // rows_per_page
-
-                for page_num in range(total_pages):
-                    start_idx = page_num * rows_per_page
-                    end_idx = min(start_idx + rows_per_page, len(ping_data))
-                    page_data = ping_data[start_idx:end_idx]
-
-                    fig_ping = plt.figure(figsize=(8.5, 11), facecolor="white")
-                    ax_ping = fig_ping.add_subplot(111)
-                    ax_ping.axis("off")
-                    ax_ping.set_xlim(0, 1)
-                    ax_ping.set_ylim(0, 1)
-
-                    # Header institucional
-                    rect_header = plt.Rectangle(
-                        (0, 0.92),
-                        1,
-                        0.08,
-                        facecolor=AZUL_GOV,
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.add_patch(rect_header)
-                    ax_ping.text(
-                        0.5,
-                        0.96,
-                        f"REGISTRO DE MEDIÇÕES DE PING - Página {page_num + 1}/{total_pages}",
-                        ha="center",
-                        va="center",
-                        fontsize=12,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-
-                    # Cabeçalho da tabela (fundo azul)
-                    rect_table_header = plt.Rectangle(
-                        (0.02, 0.86),
-                        0.96,
-                        0.04,
-                        color=AZUL_ANATEL,
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.add_patch(rect_table_header)
-                    ax_ping.text(
-                        0.04,
-                        0.88,
-                        "#",
-                        ha="left",
-                        va="center",
-                        fontsize=8,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.text(
-                        0.12,
-                        0.88,
-                        "Timestamp",
-                        ha="left",
-                        va="center",
-                        fontsize=8,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.text(
-                        0.45,
-                        0.88,
-                        "Gateway",
-                        ha="left",
-                        va="center",
-                        fontsize=8,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.text(
-                        0.62,
-                        0.88,
-                        "Externo",
-                        ha="left",
-                        va="center",
-                        fontsize=8,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-                    ax_ping.text(
-                        0.80,
-                        0.88,
-                        "Status",
-                        ha="left",
-                        va="center",
-                        fontsize=8,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_ping.transAxes,
-                    )
-
-                    # Linhas da tabela com zebra striping
-                    row_height = 0.022
-                    for row_idx, (ts, local, ext) in enumerate(page_data):
-                        y_pos = 0.84 - row_idx * row_height
-                        global_idx = start_idx + row_idx + 1
-
-                        # Zebra striping
-                        if row_idx % 2 == 0:
-                            rect_row = plt.Rectangle(
-                                (0.02, y_pos - row_height / 2),
-                                0.96,
-                                row_height,
-                                color=CINZA_CLARO,
-                                transform=ax_ping.transAxes,
-                            )
-                            ax_ping.add_patch(rect_row)
-
-                        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-                        local_str = f"{local:.1f}ms" if local is not None else "TIMEOUT"
-                        ext_str = f"{ext:.1f}ms" if ext is not None else "TIMEOUT"
-
-                        if local is None or ext is None:
-                            status = "CRÍTICO"
-                            status_color = "#DC3545"
-                        elif (
-                            local > config.lag_threshold_ms
-                            or ext > config.lag_threshold_ms
-                        ):
-                            status = "ALTO"
-                            status_color = "#FFC107"
-                        else:
-                            status = "OK"
-                            status_color = "#28A745"
-
-                        ax_ping.text(
-                            0.04,
-                            y_pos,
-                            str(global_idx),
-                            ha="left",
-                            va="center",
-                            fontsize=7,
-                            color="#333",
-                            transform=ax_ping.transAxes,
-                        )
-                        ax_ping.text(
-                            0.12,
-                            y_pos,
-                            ts_str,
-                            ha="left",
-                            va="center",
-                            fontsize=7,
-                            color="#333",
-                            transform=ax_ping.transAxes,
-                        )
-                        ax_ping.text(
-                            0.45,
-                            y_pos,
-                            local_str,
-                            ha="left",
-                            va="center",
-                            fontsize=7,
-                            color="#333",
-                            transform=ax_ping.transAxes,
-                        )
-                        ax_ping.text(
-                            0.62,
-                            y_pos,
-                            ext_str,
-                            ha="left",
-                            va="center",
-                            fontsize=7,
-                            color="#333",
-                            transform=ax_ping.transAxes,
-                        )
-                        ax_ping.text(
-                            0.80,
-                            y_pos,
-                            status,
-                            ha="left",
-                            va="center",
-                            fontsize=7,
-                            color=status_color,
-                            fontweight="bold",
-                            transform=ax_ping.transAxes,
-                        )
-
-                    # Footer institucional
-                    rect_footer = plt.Rectangle(
-                        (0, 0), 1, 0.04, facecolor=AZUL_GOV, transform=ax_ping.transAxes
-                    )
-                    ax_ping.add_patch(rect_footer)
-                    ax_ping.text(
-                        0.5,
-                        0.02,
-                        "Varedura - laudo elaborado pelo consumidor",
-                        ha="center",
-                        va="center",
-                        fontsize=7,
-                        color="white",
-                        transform=ax_ping.transAxes,
-                    )
-
-                    pdf.savefig(fig_ping, dpi=150, facecolor="white")
-                    plt.close(fig_ping)
-
-            # === GRÁFICO DE PING (ESTILO INSTITUCIONAL) ===
-            fig1 = plt.figure(figsize=(14, 8), facecolor="white")
-            ax1 = fig1.add_subplot(111)
-
-            times_ping = (
-                [p[0] for p in ping_data] if ping_data else list(local_stats.timestamps)
-            )
-            local_valid = (
-                [p[1] for p in ping_data] if ping_data else list(local_stats.history)
-            )
-            ext_valid = (
-                [p[2] for p in ping_data] if ping_data else list(external_stats.history)
-            )
-
-            if times_ping:
-                # Cores institucionais
-                ax1.plot(
-                    times_ping,
-                    local_valid,
-                    label=f"Gateway ({config.gateway_ip})",
-                    color=AZUL_ANATEL,
-                    linewidth=2,
-                    marker="o",
-                    markersize=3,
-                )
-                ax1.plot(
-                    times_ping,
-                    ext_valid,
-                    label=f"Externo ({config.external_ip})",
-                    color=AMARELO_GOV,
-                    linewidth=2,
-                    marker="s",
-                    markersize=3,
-                )
-                ax1.axhline(
-                    y=config.lag_threshold_ms,
-                    color="#DC3545",
-                    linestyle="--",
-                    linewidth=2,
-                    label=f"Limite ({config.lag_threshold_ms}ms)",
-                )
-                ax1.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
-                plt.xticks(rotation=45)
-
-                start_str = times_ping[0].strftime("%Y-%m-%d %H:%M:%S")
-                end_str = times_ping[-1].strftime("%H:%M:%S")
-                ax1.set_title(
-                    f"Gráfico de Latência (Ping)\n{start_str} → {end_str}",
-                    fontsize=14,
-                    fontweight="bold",
-                    color=AZUL_GOV,
-                )
-
-                # Estatísticas
-                valid_local = [x for x in local_valid if x is not None]
-                valid_ext = [x for x in ext_valid if x is not None]
-                if valid_local and valid_ext:
-                    stats_text = (
-                        f"Gateway - Min: {min(valid_local):.1f}ms | "
-                        f"Máx: {max(valid_local):.1f}ms | Méd: {sum(valid_local) / len(valid_local):.1f}ms\n"
-                        f"Externo - Min: {min(valid_ext):.1f}ms | "
-                        f"Máx: {max(valid_ext):.1f}ms | Méd: {sum(valid_ext) / len(valid_ext):.1f}ms"
-                    )
-                    ax1.text(
-                        0.02,
-                        0.98,
-                        stats_text,
-                        transform=ax1.transAxes,
-                        fontsize=9,
-                        verticalalignment="top",
-                        bbox=dict(
-                            boxstyle="round",
-                            facecolor=CINZA_CLARO,
-                            edgecolor=AZUL_ANATEL,
-                            alpha=0.9,
-                        ),
-                    )
-            else:
-                ax1.text(
-                    0.5, 0.5, "Sem dados de ping disponíveis", ha="center", va="center"
-                )
-
-            ax1.set_xlabel("Tempo", fontweight="bold")
-            ax1.set_ylabel("Ping (ms)", fontweight="bold")
-            ax1.legend(loc="upper right")
-            ax1.grid(True, alpha=0.3)
-            ax1.set_facecolor("#FAFAFA")
-
-            plt.tight_layout()
-            pdf.savefig(fig1, dpi=150, facecolor="white")
-            plt.close(fig1)
-
-            # === TABELA DE TESTES DE VELOCIDADE (ESTILO PROFISSIONAL) ===
-            if stats.test_count > 0:
-                fig_speed = plt.figure(figsize=(8.5, 11), facecolor="white")
-                ax_speed = fig_speed.add_subplot(111)
-                ax_speed.axis("off")
-                ax_speed.set_xlim(0, 1)
-                ax_speed.set_ylim(0, 1)
-
-                # Header institucional
-                rect_header = plt.Rectangle(
-                    (0, 0.92), 1, 0.08, facecolor=AZUL_GOV, transform=ax_speed.transAxes
-                )
-                ax_speed.add_patch(rect_header)
-                ax_speed.text(
-                    0.5,
-                    0.96,
-                    f"REGISTRO DE TESTES DE VELOCIDADE - {min(32, stats.test_count)} mais recentes de {stats.test_count}",
-                    ha="center",
-                    va="center",
-                    fontsize=12,
-                    color="white",
-                    fontweight="bold",
-                    transform=ax_speed.transAxes,
-                )
-
-                # Cabeçalho da tabela (reorganizado com Provedor)
-                rect_table_header = plt.Rectangle(
-                    (0.02, 0.86),
-                    0.96,
-                    0.04,
-                    color=AZUL_ANATEL,
-                    transform=ax_speed.transAxes,
-                )
-                ax_speed.add_patch(rect_table_header)
-
-                # Colunas: #, Timestamp, Provedor, Down, Up, Status
-                col_positions = [0.03, 0.08, 0.28, 0.46, 0.60, 0.74, 0.88]
-                headers = [
-                    "#",
-                    "Horário",
-                    "Provedor",
-                    "Download",
-                    "Upload",
-                    "% plano",
-                    "Status",
-                ]
-                for pos, header in zip(col_positions, headers):
-                    ax_speed.text(
-                        pos,
-                        0.88,
-                        header,
-                        ha="left",
-                        va="center",
-                        fontsize=7,
-                        color="white",
-                        fontweight="bold",
-                        transform=ax_speed.transAxes,
-                    )
-
-                # Obter lista de provedores (se disponível)
-                providers = (
-                    list(stats.history_providers)
-                    if hasattr(stats, "history_providers")
-                    else []
-                )
-
-                # Linhas da tabela
-                row_height = 0.025
-                _tbl = list(
-                    zip(stats.timestamps, stats.history_down, stats.history_up)
-                )[-32:]
-                providers = providers[-32:]
-                for row_idx, (ts, down, up) in enumerate(_tbl):
-                    y_pos = 0.84 - row_idx * row_height
-
-                    # Zebra striping
-                    if row_idx % 2 == 0:
-                        rect_row = plt.Rectangle(
-                            (0.02, y_pos - row_height / 2),
-                            0.96,
-                            row_height,
-                            color=CINZA_CLARO,
-                            transform=ax_speed.transAxes,
-                        )
-                        ax_speed.add_patch(rect_row)
-
-                    ts_str = ts.strftime("%d/%m %H:%M")
-                    pct_down = _pct_of(down, contract_info.velocidade_down_mbps)
-                    pct_up = _pct_of(up, contract_info.velocidade_up_mbps)
-                    pct_avg = (pct_down + pct_up) / 2
-
-                    # Obter provedor
-                    provider_name = (
-                        providers[row_idx] if row_idx < len(providers) else "—"
-                    )
-                    # Abreviar nome do provedor se for muito longo
-                    if len(provider_name) > 12:
-                        provider_name = provider_name[:11] + "…"
-
-                    _row = [
-                        pct
-                        for pct, ref in (
-                            (pct_down, contract_info.velocidade_down_mbps),
-                            (pct_up, contract_info.velocidade_up_mbps if up > 0 else 0),
-                        )
-                        if ref
-                    ]
-                    pct_avg = sum(_row) / len(_row) if _row else 0.0
-                    if not _row:
-                        status = "MEDIDO"
-                        status_color = "#1351B4"
-                    elif min(_row) < pct_inst:
-                        status = f"< {pct_inst:.0f}%"
-                        status_color = "#DC3545"
-                    elif min(_row) < pct_medio:
-                        status = f"< {pct_medio:.0f}%"
-                        status_color = "#FFC107"
-                    else:
-                        status = "OK"
-                        status_color = "#28A745"
-
-                    # Dados da linha
-                    ax_speed.text(
-                        col_positions[0],
-                        y_pos,
-                        str(row_idx + 1),
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color="#333",
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[1],
-                        y_pos,
-                        ts_str,
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color="#333",
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[2],
-                        y_pos,
-                        provider_name,
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color=AZUL_ANATEL,
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[3],
-                        y_pos,
-                        f"{down:.0f}Mbps",
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color="#333",
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[4],
-                        y_pos,
-                        f"{up:.0f}Mbps",
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color="#333",
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[5],
-                        y_pos,
-                        f"{pct_avg:.0f}%" if _row else "—",
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color="#333",
-                        transform=ax_speed.transAxes,
-                    )
-                    ax_speed.text(
-                        col_positions[6],
-                        y_pos,
-                        status,
-                        ha="left",
-                        va="center",
-                        fontsize=6,
-                        color=status_color,
-                        fontweight="bold",
-                        transform=ax_speed.transAxes,
-                    )
-
-                # Footer institucional
-                rect_footer = plt.Rectangle(
-                    (0, 0), 1, 0.04, facecolor=AZUL_GOV, transform=ax_speed.transAxes
-                )
-                ax_speed.add_patch(rect_footer)
-                ax_speed.text(
-                    0.5,
-                    0.02,
-                    "Varedura - laudo elaborado pelo consumidor",
-                    ha="center",
-                    va="center",
-                    fontsize=7,
-                    color="white",
-                    transform=ax_speed.transAxes,
-                )
-
-                pdf.savefig(fig_speed, dpi=150, facecolor="white")
-                plt.close(fig_speed)
-
-                # Gráfico de velocidade (ESTILO INSTITUCIONAL)
-                fig2 = plt.figure(figsize=(14, 10), facecolor="white")
-                ax2 = fig2.add_subplot(211)
-                ax3 = fig2.add_subplot(212)
-
-                times_speed = list(stats.timestamps)
-                down_vals = list(stats.history_down)
-                up_vals = list(stats.history_up)
-
-                avg_down = sum(down_vals) / len(down_vals) if down_vals else 0
-                avg_up = sum(up_vals) / len(up_vals) if up_vals else 0
-                min_down = min(down_vals) if down_vals else 0
-                max_down = max(down_vals) if down_vals else 0
-                min_up = min(up_vals) if up_vals else 0
-                max_up = max(up_vals) if up_vals else 0
-
-                # Gráfico de Download (cores institucionais)
-                ax2.plot(
-                    times_speed,
-                    down_vals,
-                    label="Download",
-                    color=AZUL_ANATEL,
-                    linewidth=2,
-                    marker="o",
-                    markersize=5,
-                )
-                if contract_info.velocidade_down_mbps:
-                    ax2.axhline(
-                        y=contract_info.velocidade_down_mbps,
-                        color="#28A745",
-                        linestyle="--",
-                        linewidth=2,
-                        label=f"Plano ({contract_info.velocidade_down_mbps:.0f} Mbps)",
-                    )
-                    ax2.axhline(
-                        y=contract_info.velocidade_down_mbps * pct_medio / 100,
-                        color=AMARELO_GOV,
-                        linestyle=":",
-                        linewidth=2,
-                        label=f"Referência {pct_medio:.0f}%",
-                    )
-                    ax2.axhline(
-                        y=contract_info.velocidade_down_mbps * pct_inst / 100,
-                        color="#DC3545",
-                        linestyle=":",
-                        linewidth=2,
-                        label=f"Referência {pct_inst:.0f}%",
-                    )
-                ax2.set_ylabel("Download (Mbps)", fontweight="bold")
-                ax2.legend(loc="upper right")
-                ax2.grid(True, alpha=0.3)
-                ax2.set_facecolor("#FAFAFA")
-                ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m %H:%M"))
-
-                # Gráfico de Upload (cores institucionais)
-                ax3.plot(
-                    times_speed,
-                    up_vals,
-                    label="Upload",
-                    color=AMARELO_GOV,
-                    linewidth=2,
-                    marker="s",
-                    markersize=5,
-                )
-                if contract_info.velocidade_up_mbps:
-                    ax3.axhline(
-                        y=contract_info.velocidade_up_mbps,
-                        color="#28A745",
-                        linestyle="--",
-                        linewidth=2,
-                        label=f"Plano ({contract_info.velocidade_up_mbps:.0f} Mbps)",
-                    )
-                    ax3.axhline(
-                        y=contract_info.velocidade_up_mbps * pct_medio / 100,
-                        color=AMARELO_GOV,
-                        linestyle=":",
-                        linewidth=2,
-                        label=f"Referência {pct_medio:.0f}%",
-                    )
-                    ax3.axhline(
-                        y=contract_info.velocidade_up_mbps * pct_inst / 100,
-                        color="#DC3545",
-                        linestyle=":",
-                        linewidth=2,
-                        label=f"Referência {pct_inst:.0f}%",
-                    )
-                ax3.set_xlabel("Tempo", fontweight="bold")
-                ax3.set_ylabel("Upload (Mbps)", fontweight="bold")
-                ax3.legend(loc="upper right")
-                ax3.grid(True, alpha=0.3)
-                ax3.set_facecolor("#FAFAFA")
-                ax3.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m %H:%M"))
-                if len(set(times_speed)) == 1:
-                    # Uma única medição: sem isso o eixo de tempo fica sem escala.
-                    _pad = datetime.timedelta(minutes=30)
-                    for _axis in (ax2, ax3):
-                        _axis.set_xlim(times_speed[0] - _pad, times_speed[0] + _pad)
-
-                plt.suptitle(
-                    f"Gráfico de Velocidade - {stats.test_count} testes\n"
-                    f"Download: Média {avg_down:.1f} Mbps (Min: {min_down:.1f}, Max: {max_down:.1f})\n"
-                    f"Upload: Média {avg_up:.1f} Mbps (Min: {min_up:.1f}, Max: {max_up:.1f})",
-                    fontsize=10,
-                    fontweight="bold",
-                    color=AZUL_GOV,
-                )
-
-                plt.tight_layout()
-                pdf.savefig(fig2, dpi=150, facecolor="white")
-                plt.close(fig2)
-
-            # === PÁGINAS: LATÊNCIA POR DESTINO E FRANQUIA ===
-            _draw_extra_pages(pdf, plt, AZUL_GOV, AZUL_ANATEL, CINZA_CLARO)
-
-            # === PÁGINA: ANÁLISE E DIAGNÓSTICO (ESTILO PROFISSIONAL) ===
-            fig_analise = plt.figure(figsize=(8.5, 11), facecolor="white")
-            ax_analise = fig_analise.add_subplot(111)
-            ax_analise.axis("off")
-            ax_analise.set_xlim(0, 1)
-            ax_analise.set_ylim(0, 1)
-
-            # Header institucional
-            rect_header = plt.Rectangle(
-                (0, 0.92), 1, 0.08, facecolor=AZUL_GOV, transform=ax_analise.transAxes
-            )
-            ax_analise.add_patch(rect_header)
-            ax_analise.text(
-                0.5,
-                0.96,
-                "ANÁLISE E DIAGNÓSTICO",
-                ha="center",
-                va="center",
-                fontsize=14,
-                color="white",
-                fontweight="bold",
-                transform=ax_analise.transAxes,
-            )
-
-            # Calcular estatísticas gerais
-            valid_local = (
-                [p[1] for p in ping_data if p[1] is not None] if ping_data else []
-            )
-            valid_ext = (
-                [p[2] for p in ping_data if p[2] is not None] if ping_data else []
-            )
-            timeouts = (
-                len([p for p in ping_data if p[1] is None or p[2] is None])
-                if ping_data
-                else 0
-            )
-            high_latency = (
-                len(
-                    [
-                        p
-                        for p in ping_data
-                        if (p[1] and p[1] > config.lag_threshold_ms)
-                        or (p[2] and p[2] > config.lag_threshold_ms)
-                    ]
-                )
-                if ping_data
-                else 0
-            )
-
-            # Estatísticas de velocidade
-            if stats.test_count > 0:
-                avg_down = sum(stats.history_down) / len(stats.history_down)
-                _ups = [value for value in stats.history_up if value > 0]
-                avg_up = sum(_ups) / len(_ups) if _ups else 0.0
-                pct_avg_down = _pct_of(avg_down, contract_info.velocidade_down_mbps)
-                pct_avg_up = _pct_of(avg_up, contract_info.velocidade_up_mbps)
-
-                def _veredito(pct: float, ref: float) -> str:
-                    if not ref:
-                        return "SEM REFERÊNCIA"
-                    return (
-                        "DENTRO DA REFERÊNCIA"
-                        if pct >= pct_medio
-                        else "ABAIXO DA REFERÊNCIA"
-                    )
-
-                conclusao_down = _veredito(
-                    pct_avg_down, contract_info.velocidade_down_mbps
-                )
-                conclusao_up = _veredito(pct_avg_up, contract_info.velocidade_up_mbps)
-            else:
-                avg_down = avg_up = pct_avg_down = pct_avg_up = 0
-                conclusao_down = conclusao_up = "SEM DADOS"
-            _refs = [
-                pct
-                for pct, ref in (
-                    (pct_avg_down, contract_info.velocidade_down_mbps),
-                    (pct_avg_up, contract_info.velocidade_up_mbps),
-                )
-                if ref
-            ]
-            _instant_below = sum(
-                1
-                for down, up in zip(stats.history_down, stats.history_up)
-                if (
-                    contract_info.velocidade_down_mbps
-                    and _pct_of(down, contract_info.velocidade_down_mbps) < pct_inst
-                )
-                or (
-                    contract_info.velocidade_up_mbps
-                    and up > 0
-                    and _pct_of(up, contract_info.velocidade_up_mbps) < pct_inst
-                )
-            )
-
-            # Seção 1: Latência
-            ax_analise.text(
-                0.08,
-                0.86,
-                "1. ESTATISTICAS DE LATENCIA (PING)",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_analise.transAxes,
-            )
-
-            if valid_local and valid_ext:
-                latencia_lines = [
-                    f"Total de Medições: {len(ping_data)}",
-                    f"Timeouts: {timeouts} ({(timeouts / len(ping_data) * 100) if ping_data else 0:.1f}%)",
-                    f"Alta Latência (>{config.lag_threshold_ms}ms): {high_latency}",
-                    "",
-                    f"Gateway ({config.gateway_ip}): Min {min(valid_local):.1f}ms / Max {max(valid_local):.1f}ms / Med {sum(valid_local) / len(valid_local):.1f}ms",
-                    f"Externo ({config.external_ip}): Min {min(valid_ext):.1f}ms / Max {max(valid_ext):.1f}ms / Med {sum(valid_ext) / len(valid_ext):.1f}ms",
-                ]
-            else:
-                latencia_lines = ["Dados insuficientes para análise de latência"]
-
-            for i, line in enumerate(latencia_lines):
-                ax_analise.text(
-                    0.08,
-                    0.82 - i * 0.03,
-                    line,
-                    ha="left",
-                    va="center",
-                    fontsize=9,
-                    color="#333",
-                    transform=ax_analise.transAxes,
-                )
-
-            # Seção 2: Velocidade
-            ax_analise.text(
-                0.08,
-                0.60,
-                "2. ESTATISTICAS DE VELOCIDADE",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_analise.transAxes,
-            )
-
-            velocidade_lines = [
-                f"Total de Testes: {stats.test_count}",
-                "",
-                f"Download: Média {avg_down:.1f} Mbps ({pct_avg_down:.1f}% do plano) - {conclusao_down}",
-                f"Upload: Média {avg_up:.1f} Mbps ({pct_avg_up:.1f}% do plano) - {conclusao_up}",
-                f"Medições abaixo de {pct_inst:.0f}% do plano: {_instant_below}",
-            ]
-            for i, line in enumerate(velocidade_lines):
-                ax_analise.text(
-                    0.08,
-                    0.56 - i * 0.03,
-                    line,
-                    ha="left",
-                    va="center",
-                    fontsize=9,
-                    color="#333",
-                    transform=ax_analise.transAxes,
-                )
-
-            # Seção 3: Conclusão (box destacado)
-            ax_analise.text(
-                0.08,
-                0.38,
-                "3. CONCLUSAO FINAL",
-                ha="left",
-                va="center",
-                fontsize=11,
-                color=AZUL_GOV,
-                fontweight="bold",
-                transform=ax_analise.transAxes,
-            )
-
-            if stats.test_count > 0 and not _refs:
-                conclusao_cor = "#1351B4"  # Azul: informativo
-                conclusao_texto = "VELOCIDADE MEDIDA (SEM REFERÊNCIA)"
-                conclusao_detalhe = (
-                    "O plano não tem velocidade informada; os valores medidos constam acima."
-                )
-            elif stats.test_count > 0 and min(_refs) >= pct_medio and not _instant_below:
-                conclusao_cor = "#28A745"  # Verde
-                conclusao_texto = "DENTRO DA REFERÊNCIA"
-                conclusao_detalhe = f"A velocidade média atingiu ao menos {pct_medio:.0f}% do plano no período."
-            elif stats.test_count > 0:
-                conclusao_cor = "#DC3545"  # Vermelho
-                conclusao_texto = "ABAIXO DA REFERÊNCIA"
-                conclusao_detalhe = (
-                    f"Média abaixo de {pct_medio:.0f}% do plano"
-                    if min(_refs) < pct_medio
-                    else f"Há {_instant_below} medição(ões) abaixo de {pct_inst:.0f}% do plano"
-                ) + "."
-            else:
-                conclusao_cor = "#FFC107"  # Amarelo
-                conclusao_texto = "DADOS INSUFICIENTES"
-                conclusao_detalhe = "Não há dados suficientes para conclusão."
-
-            # Box de conclusão
-            rect_conclusao = plt.Rectangle(
-                (0.08, 0.22),
-                0.84,
-                0.12,
-                facecolor=CINZA_CLARO,
-                transform=ax_analise.transAxes,
-                linewidth=2,
-                edgecolor=conclusao_cor,
-            )
-            ax_analise.add_patch(rect_conclusao)
-            ax_analise.text(
-                0.5,
-                0.30,
-                conclusao_texto,
-                ha="center",
-                va="center",
-                fontsize=14,
-                color=conclusao_cor,
-                fontweight="bold",
-                transform=ax_analise.transAxes,
-            )
-            ax_analise.text(
-                0.5,
-                0.25,
-                conclusao_detalhe,
-                ha="center",
-                va="center",
-                fontsize=9,
-                color="#333",
-                transform=ax_analise.transAxes,
-            )
-
-            # Footer institucional
-            rect_footer = plt.Rectangle(
-                (0, 0), 1, 0.04, facecolor=AZUL_GOV, transform=ax_analise.transAxes
-            )
-            ax_analise.add_patch(rect_footer)
-            ax_analise.text(
-                0.5,
-                0.02,
-                "Varedura - laudo elaborado pelo consumidor",
-                ha="center",
-                va="center",
-                fontsize=7,
-                color="white",
-                transform=ax_analise.transAxes,
-            )
-
-            pdf.savefig(fig_analise, dpi=150, facecolor="white")
-            plt.close(fig_analise)
-
-        # Verificar se o arquivo temporário foi gerado corretamente
-        if not os.path.exists(pdf_temp) or os.path.getsize(pdf_temp) == 0:
-            # Remover temporários se existirem e falhar para disparar o handler
+        profile = contract_info.perfil
+        usage_bytes = ctx.get("usage_bytes")
+        if profile is not None and getattr(profile, "has_quota", False) and usage_bytes is None:
             try:
-                if os.path.exists(pdf_temp):
-                    os.remove(pdf_temp)
+                usage_bytes = get_usage_tracker().cycle_bytes(profile, now.date())
             except Exception:
-                pass
+                usage_bytes = 0
+        link_mbps = float(ctx.get("link_mbps") or 0.0)
+
+        adapters = list_network_adapters()
+        evidence = None
+        panel = None
+        if profile is not None:
+            evidence = build_report(
+                profile,
+                session_samples=combined_session,
+                usage_bytes=usage_bytes,
+                link_mbps=link_mbps,
+                now=now,
+            )
+            panel = build_contract_panel(
+                profile,
+                evidence.report,
+                current_medium=_session_net_kind,
+                adapters=adapters,
+            )
+
+        q_status = None
+        if profile is not None and getattr(profile, "has_quota", False):
+            q_status = quota_status(profile, int(usage_bytes or 0), now.date())
+
+        from monitor.report_pdf import ReportPayload, build_consumer_report_pdf
+
+        payload = ReportPayload(
+            generated_at=now,
+            profile=profile,
+            evidence=evidence,
+            panel=panel,
+            speed_samples=speed_samples,
+            ping_data=ping_data,
+            gateway_ip=config.gateway_ip,
+            external_ip=config.external_ip,
+            lag_threshold_ms=config.lag_threshold_ms,
+            network_label=contract_info.rede,
+            network_kind=_session_net_kind,
+            is_mobile=contract_info.tipo == "mobile",
+            consumer_name=str(ctx.get("consumer_name") or ""),
+            consumer_document=str(ctx.get("consumer_document") or ""),
+            target_rows=list(ctx.get("target_rows") or ()),
+            quota_status=q_status,
+            quota_measured_bytes=int(usage_bytes or 0),
+            adapters=adapters,
+            session_start=test_session_start,
+            ping_total_count=ping_total_count,
+        )
+
+        _out, pdf_warnings = build_consumer_report_pdf(payload, pdf_temp)
+        if not pdf_temp.is_file() or pdf_temp.stat().st_size == 0:
             raise RuntimeError("Arquivo PDF gerado inválido/zerado")
+        os.replace(pdf_temp, pdf_path)
 
-        # Agora criar página de assinaturas com campos editáveis usando reportlab
-        sig_note = ""
-        form_pdf_path = f"exports/temp_form_{timestamp}.pdf"
-        final_pdf_temp = pdf_temp.replace(".pdf", "_com_assinaturas.pdf.tmp")
-        try:
-            from reportlab.pdfgen import canvas as rl_canvas
-            from reportlab.lib.pagesizes import letter
-            from reportlab.lib.colors import black, lightgrey
-            try:
-                from PyPDF2 import PdfReader, PdfWriter
-            except ImportError:
-                from pypdf import PdfReader, PdfWriter
-
-            # Criar PDF temporário com formulário
-            c = rl_canvas.Canvas(form_pdf_path, pagesize=letter)
-            width, height = letter  # 612 x 792 points
-
-            # Título
-            c.setFont("Helvetica-Bold", 16)
-            c.drawCentredString(width / 2, height - 50, "TERMO DE VERIFICAÇÃO")
-
-            # Linha decorativa
-            c.setStrokeColor(black)
-            c.setLineWidth(2)
-            c.line(50, height - 70, width - 50, height - 70)
-
-            # Texto de declaração
-            c.setFont("Helvetica", 10)
-            c.drawCentredString(
-                width / 2,
-                height - 100,
-                "Declaro que presenciei a realização dos testes de velocidade e latência",
-            )
-            c.drawCentredString(
-                width / 2,
-                height - 115,
-                "descritos neste relatório, realizados pelo consumidor com o Varedura.",
-            )
-
-            # Seção Cliente
-            c.setFont("Helvetica-Bold", 12)
-            c.drawString(50, height - 160, "CLIENTE / CONTRATANTE")
-            c.line(50, height - 165, 250, height - 165)
-
-            # Campos editáveis do Cliente
-            c.setFont("Helvetica", 10)
-            y_pos = height - 200
-
-            c.drawString(50, y_pos, "Nome:")
-            c.acroForm.textfield(
-                name="cliente_nome",
-                x=100,
-                y=y_pos - 5,
-                width=350,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            y_pos -= 35
-            c.drawString(50, y_pos, "CPF/CNPJ:")
-            c.acroForm.textfield(
-                name="cliente_cpf",
-                x=120,
-                y=y_pos - 5,
-                width=200,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            y_pos -= 35
-            c.drawString(50, y_pos, "Data:")
-            c.acroForm.textfield(
-                name="cliente_data",
-                x=100,
-                y=y_pos - 5,
-                width=100,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-                value=datetime.datetime.now().strftime("%d/%m/%Y"),
-            )
-
-            y_pos -= 50
-            c.drawString(50, y_pos, "Assinatura: _____________________________________")
-
-            # Seção Técnico
-            y_pos -= 60
-            c.setFont("Helvetica-Bold", 12)
-            c.drawString(50, y_pos, "TÉCNICO RESPONSÁVEL")
-            c.line(50, y_pos - 5, 250, y_pos - 5)
-
-            c.setFont("Helvetica", 10)
-            y_pos -= 40
-
-            c.drawString(50, y_pos, "Nome:")
-            c.acroForm.textfield(
-                name="tecnico_nome",
-                x=100,
-                y=y_pos - 5,
-                width=350,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            y_pos -= 35
-            c.drawString(50, y_pos, "CPF:")
-            c.acroForm.textfield(
-                name="tecnico_cpf",
-                x=100,
-                y=y_pos - 5,
-                width=150,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            y_pos -= 35
-            c.drawString(50, y_pos, "Registro/Matrícula:")
-            c.acroForm.textfield(
-                name="tecnico_registro",
-                x=150,
-                y=y_pos - 5,
-                width=150,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            y_pos -= 35
-            c.drawString(50, y_pos, "Data:")
-            c.acroForm.textfield(
-                name="tecnico_data",
-                x=100,
-                y=y_pos - 5,
-                width=100,
-                height=20,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-                value=datetime.datetime.now().strftime("%d/%m/%Y"),
-            )
-
-            y_pos -= 50
-            c.drawString(50, y_pos, "Assinatura: _____________________________________")
-
-            # Seção Observações
-            y_pos -= 60
-            c.setFont("Helvetica-Bold", 12)
-            c.drawString(50, y_pos, "OBSERVAÇÕES")
-            c.line(50, y_pos - 5, 150, y_pos - 5)
-
-            c.setFont("Helvetica", 10)
-            y_pos -= 30
-            c.acroForm.textfield(
-                name="observacoes",
-                x=50,
-                y=y_pos - 60,
-                width=500,
-                height=70,
-                borderWidth=1,
-                borderColor=black,
-                fillColor=lightgrey,
-                textColor=black,
-                fontSize=10,
-            )
-
-            # Rodapé com informações da operadora
-            c.setFont("Helvetica", 8)
-            c.drawCentredString(
-                width / 2,
-                50,
-                " | ".join(
-                    part
-                    for part in (
-                        f"Operadora: {contract_info.operadora}",
-                        f"Tel: {contract_info.telefone_operadora}"
-                        if contract_info.telefone_operadora
-                        else "",
-                        f"E-mail: {contract_info.email_operadora}"
-                        if contract_info.email_operadora
-                        else "",
-                    )
-                    if part
-                ),
-            )
-            c.drawCentredString(
-                width / 2, 38, "Laudo particular elaborado pelo consumidor com o Varedura"
-            )
-
-            c.save()
-
-            # Mesclar PDFs: relatório + formulário de assinaturas
-            reader_main = PdfReader(pdf_temp)
-            reader_form = PdfReader(form_pdf_path)
-            writer = PdfWriter()
-
-            # Adicionar todas as páginas do relatório principal
-            for page in reader_main.pages:
-                writer.add_page(page)
-
-            # Adicionar página de formulário
-            for page in reader_form.pages:
-                writer.add_page(page)
-
-            # Salvar PDF final em arquivo temporário
-            with open(final_pdf_temp, "wb") as f:
-                writer.write(f)
-
-            # Limpar temporários e mover arquivo final de forma atômica
-            try:
-                if os.path.exists(form_pdf_path):
-                    os.remove(form_pdf_path)
-                if os.path.exists(pdf_temp):
-                    os.remove(pdf_temp)
-            except Exception:
-                pass
-
-            os.replace(final_pdf_temp, pdf_filename)
-
-        except ImportError as e:
-            # Se reportlab/PyPDF2 não estiverem disponíveis, preserva o PDF principal
-            if os.path.exists(pdf_temp) and not os.path.exists(pdf_filename):
-                os.replace(pdf_temp, pdf_filename)
-            sig_note = f" (sem página de assinaturas: {e})"
-        except Exception as e:
-            # Qualquer outro erro na criação da página de assinaturas: preserva o PDF principal
-            if os.path.exists(pdf_temp) and not os.path.exists(pdf_filename):
-                os.replace(pdf_temp, pdf_filename)
-            sig_note = f" (página de assinaturas ignorada: {type(e).__name__})"
-        finally:
-            for tmp_path in (form_pdf_path, final_pdf_temp):
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except Exception:
-                    pass
+        extra_note = ""
+        if "matplotlib" in pdf_warnings:
+            extra_note = f" ({t('pdf.no_matplotlib_note')})"
 
         with _export_lock:
             _export_status["message"] = (
-                f"[green]✅ Relatório exportado: {pdf_filename}{sig_note}[/]"
+                f"[green]✅ Relatório exportado: {pdf_path}{extra_note}[/]"
             )
-            _export_status["path"] = pdf_filename
+            _export_status["path"] = str(pdf_path)
             _export_status["completed"] = True
             _export_status["running"] = False
 
     except ImportError as e:
+        missing_name = str(e)
+        if "reportlab" in missing_name.lower():
+            msg = f"[yellow]⚠ {t('pdf.missing_reportlab_status')} ({e}); CSVs exportados.[/]"
+        else:
+            msg = f"[yellow]⚠ Dependência ausente para PDF ({e}); CSVs exportados.[/]"
         with _export_lock:
-            _export_status["message"] = (
-                f"[yellow]⚠ matplotlib não disponível ({e}); CSVs exportados em exports/[/]"
-            )
+            _export_status["message"] = msg
+            _export_status["path"] = None
             _export_status["completed"] = True
             _export_status["running"] = False
     except Exception as e:
-        # Limpar arquivos temporários caso erro
-        try:
-            if "pdf_temp" in locals() and os.path.exists(pdf_temp):
-                os.remove(pdf_temp)
-        except Exception:
-            pass
-
         # Registrar traceback em arquivo de log persistente
         try:
-            os.makedirs(os.path.dirname(config.export_error_log), exist_ok=True)
+            err_dir = os.path.dirname(config.export_error_log)
+            if err_dir:
+                os.makedirs(err_dir, exist_ok=True)
             import traceback
 
             with open(config.export_error_log, "a", encoding="utf-8") as logf:
@@ -2572,15 +1043,27 @@ def _generate_combined_pdf_worker(full_history: bool = False):
             _export_status["message"] = (
                 f"[red]❌ Erro ao gerar relatório: {str(e)[:200]}[/]"
             )
+            _export_status["path"] = None
             _export_status["completed"] = True
             _export_status["running"] = False
+    finally:
+        if pdf_temp_path and os.path.exists(pdf_temp_path):
+            try:
+                os.remove(pdf_temp_path)
+            except OSError:
+                pass
+        _export_done_event.set()
 
 
-def export_combined_report(full_history: bool = False) -> str:
+def export_combined_report(
+    full_history: bool = False,
+    output_dir: str | os.PathLike | None = None,
+) -> str:
     """Inicia exportação do relatório combinado em thread separada.
 
     Args:
         full_history: Se True, tenta exportar todo o histórico sem downsampling.
+        output_dir: Pasta de destino opcional (padrão ``exports``).
     """
     global _export_status
 
@@ -2588,12 +1071,20 @@ def export_combined_report(full_history: bool = False) -> str:
         if _export_status["running"]:
             return f"[yellow]{t('stalker.export_already_running')}[/]"
 
-        # Verificar se há dados para exportar
+        with _context_lock:
+            has_ctx_data = bool(
+                _report_context.get("has_data")
+                or _report_context.get("target_rows")
+                or _report_context.get("session_samples")
+            )
+
+        # Verificar se há dados para exportar (inclui evidências persistidas do plano)
         if (
             not local_stats.history
             and not snapshot_ping_history()
             and get_speed_tester().stats.test_count == 0
-            and not _report_context.get("has_data")
+            and not has_ctx_data
+            and not _has_persisted_evidence()
         ):
             return f"[yellow]{t('stalker.export_no_data')}[/]"
 
@@ -2601,16 +1092,24 @@ def export_combined_report(full_history: bool = False) -> str:
         _export_status["completed"] = False
         _export_status["message"] = None
         _export_status["path"] = None
+        _export_done_event.clear()
 
     # Iniciar thread de exportação
     export_thread = threading.Thread(
-        target=_generate_combined_pdf_worker, args=(full_history,), daemon=True
+        target=_generate_combined_pdf_worker,
+        args=(full_history, os.path.abspath(output_dir or "exports")),
+        daemon=True,
     )
     export_thread.start()
 
     if full_history:
         return f"[cyan]{t('stalker.export_pdf_full_bg')}[/]"
     return f"[cyan]{t('stalker.export_pdf_bg')}[/]"
+
+
+def wait_for_export(timeout: float = 15.0) -> bool:
+    """Aguarda a conclusão da exportação em andamento (``True`` se finalizou)."""
+    return _export_done_event.wait(timeout=max(0.0, float(timeout)))
 
 
 def get_last_export_path() -> Optional[str]:

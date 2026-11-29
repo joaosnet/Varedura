@@ -1,5 +1,6 @@
 """Catalogue, validation, migration and bounded ICMP probe tests."""
 
+import sys
 import threading
 
 import pytest
@@ -235,3 +236,56 @@ def test_probe_ping_has_parent_timeout(monkeypatch):
     result = targets.probe_ping("1.1.1.1", timeout_seconds=0.05)
     assert result.status is targets.PingStatus.TIMEOUT
     assert result.duration_ms < 500
+
+
+def test_build_ping_command_darwin_ipv6_omits_unsupported_w_flag():
+    cmd = targets.build_ping_command(
+        "2606:4700:4700::1111", timeout_seconds=2.0, system="Darwin"
+    )
+    assert cmd == ["ping6", "-c", "1", "2606:4700:4700::1111"]
+    assert "-W" not in cmd
+
+
+def test_parse_ping_latency_ignores_linux_100_percent_loss_summary():
+    output = (
+        "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\n"
+        "--- 1.1.1.1 ping statistics ---\n"
+        "1 packets transmitted, 0 received, 100% packet loss, time 0ms\n"
+    )
+    assert targets.parse_ping_latency(output) is None
+
+
+def test_target_selection_from_config_ignores_null_custom_host():
+    selection = targets.TargetSelection.from_config(
+        {
+            "network_schema_version": targets.NETWORK_SCHEMA_VERSION,
+            "custom_targets": [{"id": "custom_bad", "host": None, "label": None}],
+            "selected_target_ids": ["custom_bad"],
+        }
+    )
+    assert selection.targets == ()
+
+
+def test_probe_ping_does_not_cap_timeout_at_one_second_and_drains_large_pipes(
+    monkeypatch,
+):
+    captured = {}
+
+    def fake_build(host, *, timeout_seconds=1.0, system=None):
+        captured["timeout"] = timeout_seconds
+        return [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.write('x' * 24000); "
+                "sys.stderr.write('y' * 24000); "
+                "print(' time=11.5ms')"
+            ),
+        ]
+
+    monkeypatch.setattr(targets, "build_ping_command", fake_build)
+    result = targets.probe_ping("1.1.1.1", timeout_seconds=3.0)
+    assert captured["timeout"] == 3.0
+    assert result.status is targets.PingStatus.SUCCESS
+    assert result.latency_ms == 11.5

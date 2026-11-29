@@ -34,6 +34,40 @@ from varedura import termux_env
 _NEW_PLAN = "__new__"
 _AUTO = "__auto__"
 
+# Campos extras do formulário: (id do widget, campo do perfil, chave i18n).
+_TEXT_FIELDS = (
+    ("plan-telefone", "telefone", "plans.telefone"),
+    ("plan-whatsapp", "whatsapp", "plans.whatsapp"),
+    ("plan-email", "email", "plans.email"),
+)
+_CONTRACT_TEXT_FIELDS = (
+    ("plan-contract-number", "contract_number", "plans.contract_number"),
+    ("plan-installation-address", "installation_address", "plans.installation_address"),
+    ("plan-contract-date", "contract_date", "plans.contract_date"),
+    ("plan-currency", "currency", "plans.currency"),
+)
+_CONTRACT_NUMBER_FIELDS = (
+    ("plan-fidelity-months", "fidelity_months", "plans.fidelity_months"),
+    ("plan-fidelity-benefit", "fidelity_benefit", "plans.fidelity_benefit"),
+    ("plan-monthly-price", "monthly_price", "plans.monthly_price"),
+    ("plan-promo-price", "promo_price", "plans.promo_price"),
+    ("plan-due-day", "due_day", "plans.due_day"),
+)
+_REFERENCE_FIELDS = (
+    ("plan-ref-avg", "ref_avg_pct", "plans.ref_avg"),
+    ("plan-ref-instant", "ref_instant_pct", "plans.ref_instant"),
+    ("plan-ref-latency", "ref_latency_ms", "plans.ref_latency"),
+    ("plan-ref-jitter", "ref_jitter_ms", "plans.ref_jitter"),
+    ("plan-ref-loss", "ref_loss_pct", "plans.ref_loss"),
+    ("plan-ref-availability", "ref_availability_pct", "plans.ref_availability"),
+)
+_CONTRACT_PLACEHOLDERS = {
+    "contract_number": "plans.contract_number_ph",
+    "installation_address": "plans.installation_address_ph",
+}
+_ALL_TEXT = _TEXT_FIELDS + _CONTRACT_TEXT_FIELDS
+_ALL_NUMBERS = _CONTRACT_NUMBER_FIELDS + _REFERENCE_FIELDS
+
 PLANS_CSS = """
 #plan-binding { color: $text-muted; height: auto; padding: 0 1; }
 #network-plan-status { color: $text-muted; width: 100%; height: auto; padding: 0 1; margin-bottom: 1; }
@@ -42,6 +76,17 @@ PLANS_CSS = """
 
 def _fmt_number(value: float) -> str:
     return f"{value:g}"
+
+
+def _default_preset() -> str:
+    """Régua de um plano novo: a brasileira só para quem usa o app em português."""
+    from i18n import get_language
+
+    return "br_anatel" if get_language() == "pt" else "custom"
+
+
+def _fmt_optional(value: float) -> str:
+    return f"{value:g}" if value else ""
 
 
 def _fmt_speed(value: float) -> str:
@@ -91,6 +136,10 @@ class PlansMixin:
         except Exception:
             pass
         self._update_plan_status_label()
+        try:
+            self._refresh_contract_panel()
+        except Exception:
+            pass  # painel de contrato ainda não montado
 
     @work(thread=True, exclusive=True, group="plan-network")
     def _detect_active_network_bg(self) -> None:
@@ -159,15 +208,48 @@ class PlansMixin:
             self._speed_history_key = key
         return self._speed_history_cache
 
+    def _speed_sample_counts(self, sample) -> bool:
+        """A medição vale para o veredito do plano ativo (regra de cabo)?"""
+        from monitor.contract_compliance import counts_for_verdict
+
+        return counts_for_verdict(self._active_profile, sample.network_kind)
+
+    @staticmethod
+    def _speed_medium_label(sample) -> str:
+        key = {
+            "ethernet": "network.medium_ethernet",
+            "wifi": "network.medium_wifi",
+            "mobile": "network.medium_mobile",
+        }.get(sample.network_kind)
+        return t(key) if key else "—"
+
     def _speed_summary_text(self, samples: list) -> str:
         """Linha de resumo acima da tabela: quantas medições e a média vs. plano."""
+        from monitor.contract_compliance import reference_for
         from monitor.plan_profiles import evaluate_speed
 
         profile = self._active_profile
         name = profile.name if profile else t("plans.status_none")
         if not samples:
             return t("network.speed_summary_empty", plan=name)
-        verdict = evaluate_speed(profile, samples)
+        counted = [sample for sample in samples if self._speed_sample_counts(sample)]
+        if not counted:
+            return t("network.speed_summary_unwired", plan=name, count=len(samples))
+        preset, reference = reference_for(profile)
+        verdict = evaluate_speed(
+            profile,
+            counted,
+            average_min_pct=reference.avg_min_pct,
+            instant_min_pct=reference.instant_min_pct,
+        )
+        if not preset.verdict:
+            return t(
+                "network.speed_summary_noref",
+                plan=name,
+                count=verdict.samples,
+                down=f"{verdict.avg_down:.0f}",
+                up=f"{verdict.avg_up:.0f}",
+            )
         if verdict.status == "no_reference":
             return t(
                 "network.speed_summary_noref",
@@ -251,6 +333,26 @@ class PlansMixin:
         ]
 
     def _compose_plan_settings(self) -> ComposeResult:
+        from cli.ui_shared import load_consumer_info
+
+        consumer = load_consumer_info()
+        yield Label(t("consumer.section_title"), classes="section-title")
+        yield Label(t("consumer.hint"), classes="hint-text")
+        with Horizontal(classes="form-row"):
+            yield Label(t("consumer.name"))
+            yield Input(
+                value=consumer["name"],
+                placeholder=t("consumer.name_ph"),
+                id="consumer-name",
+            )
+        with Horizontal(classes="form-row"):
+            yield Label(t("consumer.document"))
+            yield Input(
+                value=consumer["document"],
+                placeholder=t("consumer.document_ph"),
+                id="consumer-document",
+            )
+
         profiles = self._plan_profiles()
         current = find_profile(profiles, self._plan_form_id) or (
             profiles[0] if profiles else None
@@ -341,13 +443,79 @@ class PlansMixin:
                 id="plan-used-offset",
                 type="number",
             )
+        for widget_id, attr, label in _TEXT_FIELDS:
+            with Horizontal(classes="form-row"):
+                yield Label(t(label))
+                yield Input(value=str(getattr(current, attr, "") or ""), id=widget_id)
         yield Label(self._plan_binding_text(current), id="plan-binding")
         with Horizontal(classes="button-row"):
             yield Button(t("plans.btn_bind"), id="plan-bind")
             yield Button(t("plans.btn_unbind"), id="plan-unbind")
             yield Button(t("plans.btn_delete"), id="plan-delete", variant="error")
 
+        from monitor.contract_compliance import PRESETS
+
+        yield Label(t("plans.contract_section"), classes="section-title")
+        yield Label(t("plans.contract_hint"), classes="hint-text")
+        for widget_id, attr, label in _CONTRACT_TEXT_FIELDS:
+            ph_key = _CONTRACT_PLACEHOLDERS.get(attr)
+            placeholder = (
+                t(ph_key)
+                if ph_key
+                else (
+                    "AAAA-MM-DD" if attr == "contract_date" else t("plans.currency_default")
+                )
+            )
+            with Horizontal(classes="form-row"):
+                yield Label(t(label))
+                yield Input(
+                    value=str(getattr(current, attr, "") or ""),
+                    placeholder=placeholder,
+                    id=widget_id,
+                )
+        for widget_id, attr, label in _CONTRACT_NUMBER_FIELDS:
+            with Horizontal(classes="form-row"):
+                yield Label(t(label))
+                yield Input(
+                    value=_fmt_optional(getattr(current, attr, 0)),
+                    placeholder="0",
+                    id=widget_id,
+                    type="number",
+                )
+        with Horizontal(classes="form-row"):
+            yield Label(t("plans.wired_only"))
+            yield Switch(
+                value=bool(current.wired_only) if current else True, id="plan-wired-only"
+            )
+        yield Label(t("plans.reference_section"), classes="section-title")
+        with Horizontal(classes="form-row"):
+            yield Label(t("plans.reference_preset"))
+            yield Select(
+                [(t(f"contract.preset_{name}"), name) for name in PRESETS],
+                value=current.reference_preset
+                if current and current.reference_preset in PRESETS
+                else _default_preset(),
+                allow_blank=False,
+                id="plan-reference-preset",
+            )
+        yield Label(t("plans.reference_hint"), classes="hint-text")
+        for widget_id, attr, label in _REFERENCE_FIELDS:
+            with Horizontal(classes="form-row"):
+                yield Label(t(label))
+                yield Input(
+                    value=_fmt_optional(getattr(current, attr, 0)),
+                    placeholder=t("plans.reference_default"),
+                    id=widget_id,
+                    type="number",
+                )
+
         yield Label(t("autospeed.section_title"), classes="section-title")
+        with Horizontal(classes="form-row"):
+            yield Label(t("autospeed.peak_only"))
+            yield Switch(
+                value=bool(self._network_config.get("auto_speed_peak_only", False)),
+                id="auto-speed-peak",
+            )
         with Horizontal(classes="form-row"):
             yield Label(t("autospeed.interval"))
             yield Input(
@@ -356,12 +524,10 @@ class PlansMixin:
                 id="auto-speed-minutes",
                 type="integer",
             )
-        from monitor.auto_speed import describe_status
-
-        status = describe_status()
+        status = {"background": False, "last_run": None}
         with Horizontal(classes="form-row"):
             yield Label(t("autospeed.background"))
-            yield Switch(value=bool(status["background"]), id="auto-speed-cron")
+            yield Switch(value=False, id="auto-speed-cron")
         yield Label(self._auto_speed_status_text(status), id="auto-speed-status")
         yield Label(t("autospeed.hint"), classes="hint-text")
 
@@ -383,9 +549,19 @@ class PlansMixin:
             "#plan-cycle-days": str(profile.cycle_days) if profile else "30",
             "#plan-used-offset": _fmt_number(profile.used_offset_gb) if profile else "",
         }
+        for widget_id, attr, _label in _ALL_TEXT:
+            values[f"#{widget_id}"] = str(getattr(profile, attr, "") or "")
+        for widget_id, attr, _label in _ALL_NUMBERS:
+            values[f"#{widget_id}"] = _fmt_optional(getattr(profile, attr, 0))
         try:
             for selector, value in values.items():
                 self.query_one(selector, Input).value = value
+            self.query_one("#plan-wired-only", Switch).value = (
+                bool(profile.wired_only) if profile else True
+            )
+            self.query_one("#plan-reference-preset", Select).value = (
+                profile.reference_preset if profile else _default_preset()
+            )
             self.query_one("#plan-kind", Select).value = (
                 profile.kind if profile else PlanKind.FIXED
             ).value
@@ -457,6 +633,28 @@ class PlansMixin:
             cycle_days=cycle_days,
             used_offset_gb=offset,
         )
+        for widget_id, attr, _label in _ALL_TEXT:
+            data[attr] = text(f"#{widget_id}")
+        if data["contract_date"]:
+            data["contract_date"] = datetime.date.fromisoformat(
+                data["contract_date"]
+            ).isoformat()
+        for widget_id, attr, _label in _ALL_NUMBERS:
+            data[attr] = number(f"#{widget_id}")
+        due_day = data["due_day"]
+        if due_day != int(due_day) or not (due_day == 0 or 1 <= due_day <= 31):
+            raise ValueError("due_day")
+        fidelity_months = data["fidelity_months"]
+        if fidelity_months != int(fidelity_months) or not (0 <= fidelity_months <= 120):
+            raise ValueError("fidelity_months")
+        for pct_field in ("ref_avg_pct", "ref_instant_pct", "ref_loss_pct", "ref_availability_pct"):
+            if not (0.0 <= data[pct_field] <= 100.0):
+                raise ValueError(pct_field)
+        if not data.get("currency"):
+            data["currency"] = t("plans.currency_default")
+        data["wired_only"] = bool(self.query_one("#plan-wired-only", Switch).value)
+        preset = self.query_one("#plan-reference-preset", Select).value
+        data["reference_preset"] = preset if isinstance(preset, str) else _default_preset()
         if base is None and kind is PlanKind.MOBILE:
             data["match_kind"] = NetworkKind.MOBILE.value
         profile = PlanProfile.from_dict(data)
@@ -480,6 +678,9 @@ class PlansMixin:
         try:
             raw_minutes = self.query_one("#auto-speed-minutes", Input).value.strip()
             cfg["auto_speed_minutes"] = normalize_minutes(raw_minutes or 0)
+            cfg["auto_speed_peak_only"] = bool(
+                self.query_one("#auto-speed-peak", Switch).value
+            )
         except Exception:
             pass
         profiles = profiles_from_prefs(cfg.get("plan_profiles"))
@@ -510,6 +711,15 @@ class PlansMixin:
         if fixed is not None:
             cfg["contracted_down"] = fixed.down_mbps
             cfg["contracted_up"] = fixed.up_mbps
+        try:
+            from cli.ui_shared import save_consumer_info
+
+            save_consumer_info(
+                self.query_one("#consumer-name", Input).value,
+                self.query_one("#consumer-document", Input).value,
+            )
+        except Exception:
+            pass
         return True
 
     def _plans_after_save(self) -> None:
@@ -557,9 +767,8 @@ class PlansMixin:
 
     def _refresh_auto_speed_status(self, status: dict | None = None) -> None:
         if status is None:
-            from monitor.auto_speed import describe_status
-
-            status = describe_status()
+            self._load_auto_speed_status_bg()
+            return
         try:
             self.query_one("#auto-speed-status", Label).update(
                 self._auto_speed_status_text(status)
@@ -569,6 +778,13 @@ class PlansMixin:
                 switch.value = bool(status.get("background"))
         except Exception:
             pass
+
+    @work(thread=True, exclusive=True, group="auto-speed-status")
+    def _load_auto_speed_status_bg(self) -> None:
+        from monitor.auto_speed import describe_status
+
+        status = describe_status()
+        self.call_from_thread(self._refresh_auto_speed_status, status)
 
     @work(thread=True, exclusive=True, group="auto-speed-cron")
     def _apply_auto_speed_background(self, enabled: bool) -> None:
@@ -601,10 +817,13 @@ class PlansMixin:
             return
         if getattr(self, "_speed_test_active", False):
             return
-        from monitor.auto_speed import is_due, network_block_reason
+        from monitor.auto_speed import _in_peak_window, is_due, network_block_reason
 
         if network_block_reason(self._active_network) or not is_due(minutes):
             return
+        if bool(self._network_config.get("auto_speed_peak_only", False)):
+            if not _in_peak_window(self._active_profile, datetime.datetime.now()):
+                return
         self._auto_speed_running = True
         self._run_auto_speed(minutes)
 
@@ -617,6 +836,7 @@ class PlansMixin:
                 network=self._active_network,
                 profile=self._active_profile,
                 minutes=minutes,
+                peak_only=bool(self._network_config.get("auto_speed_peak_only", False)),
             )
         except Exception as exc:
             outcome = {"status": "failed", "error": str(exc)[:120]}
@@ -642,6 +862,7 @@ class PlansMixin:
             from monitor.speed_tester import get_speed_tester
 
             self._render_speed_table(get_speed_tester().get_stats_snapshot())
+            self._refresh_contract_panel()
         except Exception:
             pass  # aba Rede ainda não montada
 

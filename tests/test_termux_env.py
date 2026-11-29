@@ -507,3 +507,69 @@ def test_publish_export_copies_to_shared_documents(tmp_path, monkeypatch):
     assert published == documents / "Varedura" / "relatorio_formal_x.pdf"
     assert published.read_bytes() == report.read_bytes()
     assert te.publish_export(tmp_path / "nao_existe.pdf") is None
+
+
+def test_mobile_bytes_zombie_pid_and_wakelock_marker(monkeypatch, tmp_path):
+    # Missing /proc/net/dev or no rmnet/ccmni -> None
+    monkeypatch.setattr(te, "_read_text_optional", lambda _p: None)
+    assert te.read_mobile_data_bytes() is None
+
+    monkeypatch.setattr(
+        te,
+        "_read_text_optional",
+        lambda _p: "  wlan0: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n",
+    )
+    assert te.read_mobile_data_bytes() is None
+
+    monkeypatch.setattr(
+        te,
+        "_read_text_optional",
+        lambda _p: "  rmnet_data0: 400 1 0 0 0 0 0 0 600 1 0 0 0 0 0 0\n",
+    )
+    assert te.read_mobile_data_bytes() == 1000
+
+    # Zombie 'Z' in /proc/<pid>/stat is treated as dead
+    real_path = te.Path
+
+    class FakeProcPath:
+        def __init__(self, p: str):
+            self._p = str(p)
+
+        def is_dir(self) -> bool:
+            return self._p == "/proc"
+
+        def exists(self) -> bool:
+            return self._p == "/proc/4242"
+
+        def __truediv__(self, other: str):
+            return FakeProcPath(f"{self._p}/{other}")
+
+    monkeypatch.setattr(
+        te,
+        "Path",
+        lambda p: FakeProcPath(p) if str(p).startswith("/proc") else real_path(p),
+    )
+    monkeypatch.setattr(
+        te,
+        "_read_text_optional",
+        lambda p: "4242" if str(p).endswith("pid") else "4242 (foo (bar)) Z 1 1 1 0",
+    )
+    assert te._pid_file_alive(tmp_path / "test.pid") is False
+
+    # Wakelock creates and removes marker file
+    monkeypatch.setattr(te, "Path", real_path)
+    prefix = tmp_path / "usr"
+    monkeypatch.setenv("PREFIX", str(prefix))
+    monkeypatch.setattr(te.shutil, "which", lambda n: f"/bin/{n}")
+    monkeypatch.setattr(
+        te.subprocess,
+        "run",
+        lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    ok, _ = te.toggle_termux_service("wakelock", True)
+    assert ok is True
+    marker = prefix / "var" / "run" / "termux-wake-lock"
+    assert marker.exists()
+    ok, _ = te.toggle_termux_service("wakelock", False)
+    assert ok is True
+    assert not marker.exists()

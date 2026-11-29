@@ -20,6 +20,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -129,6 +130,7 @@ _WINDOWS_HELPER_OPERATIONS = {
     "renew_dhcp",
     "adapter_disable",
     "adapter_enable",
+    "adapter_reconnect",
     "enable_wifi",
 }
 _REPAIR_MUTATION_LOCK = threading.Lock()
@@ -162,7 +164,15 @@ function run(argv) {
 
 
 def _normalize_platform(value: str | None) -> str:
-    name = (value or platform.system()).casefold()
+    if value is None:
+        from varedura.termux_env import is_android
+
+        if is_android():
+            return "android"
+        raw = platform.system()
+    else:
+        raw = value or platform.system()
+    name = raw.casefold()
     if name in {"win32", "cygwin", "windows"}:
         return "windows"
     if name in {"darwin", "mac", "macos"}:
@@ -235,9 +245,9 @@ public static class VareduraNative {
         public UIntPtr PeakProcessMemoryUsed;
         public UIntPtr PeakJobMemoryUsed;
     }
-    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     public struct IP_ADAPTER_INDEX_MAP {
-        public int Index;
+        public uint Index;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)]
         public string Name;
     }
@@ -249,7 +259,33 @@ public static class VareduraNative {
     [DllImport("kernel32.dll")]
     public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("iphlpapi.dll")]
+    public static extern uint GetInterfaceInfo(IntPtr pIfTable, ref int dwOutBufLen);
+    [DllImport("iphlpapi.dll")]
     public static extern uint IpRenewAddress(ref IP_ADAPTER_INDEX_MAP adapter);
+    public static uint RenewByIndex(uint ifIndex) {
+        int len = 0;
+        uint res = GetInterfaceInfo(IntPtr.Zero, ref len);
+        if (res == 232) { return 0; }
+        if (res != 122 || len <= 0) { return res == 0 ? 1u : res; }
+        IntPtr buf = Marshal.AllocHGlobal(len);
+        try {
+            res = GetInterfaceInfo(buf, ref len);
+            if (res != 0) { return res; }
+            int count = Marshal.ReadInt32(buf);
+            int stride = Marshal.SizeOf(typeof(IP_ADAPTER_INDEX_MAP));
+            for (int i = 0; i < count; i++) {
+                IntPtr ptr = IntPtr.Add(buf, 4 + i * stride);
+                IP_ADAPTER_INDEX_MAP map = (IP_ADAPTER_INDEX_MAP)Marshal.PtrToStructure(
+                    ptr, typeof(IP_ADAPTER_INDEX_MAP));
+                if (map.Index == ifIndex) {
+                    return IpRenewAddress(ref map);
+                }
+            }
+            return 1168;
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
 }
 """
 
@@ -290,15 +326,25 @@ def _windows_elevated_script(
         body = identity + "$adapter[0] | Enable-NetAdapter -Confirm:$false;"
     elif operation == "adapter_disable":
         body = identity + "$adapter[0] | Disable-NetAdapter -Confirm:$false;"
+    elif operation == "adapter_reconnect":
+        body = (
+            identity
+            + "$adapter[0] | Disable-NetAdapter -Confirm:$false; "
+            + "try { Start-Sleep -Seconds 2 } "
+            + "finally { $adapter[0] | Enable-NetAdapter -Confirm:$false };"
+        )
     else:
         body = (
-            identity + "$map=New-Object VareduraNative+IP_ADAPTER_INDEX_MAP; "
-            "$map.Index=[int]$adapter[0].ifIndex; $map.Name=''; "
-            "$renew=[VareduraNative]::IpRenewAddress([ref]$map); "
+            identity
+            + "$renew=[VareduraNative]::RenewByIndex([uint32]$adapter[0].ifIndex); "
             "if ($renew -ne 0) { exit 32 }; "
+            "$v6=Get-NetIPInterface -InterfaceIndex $adapter[0].ifIndex "
+            "-AddressFamily IPv6 -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Dhcp -eq 'Enabled' -or $_.Dhcp -eq 1 }; "
+            "if ($v6) { "
             "$ipconfig=Join-Path ([Environment]::GetFolderPath('System')) "
             "'ipconfig.exe'; & $ipconfig /renew6 $name | Out-Null; "
-            "if ($LASTEXITCODE -ne 0) { exit 33 };"
+            "if ($LASTEXITCODE -ne 0) { exit 33 }; };"
         )
 
     return (
@@ -355,6 +401,25 @@ def _kill_process(process: subprocess.Popen[str]) -> None:
             process.wait(timeout=0.45)
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+def _drain_repair_stream(
+    stream: object, sink: list[str], *, limit: int = 32_768
+) -> None:
+    if stream is None:
+        return
+    collected = 0
+    try:
+        while True:
+            chunk = stream.read(4096)  # type: ignore[attr-defined]
+            if not chunk:
+                break
+            if collected < limit:
+                piece = chunk[: limit - collected]
+                sink.append(piece)
+                collected += len(piece)
+    except (OSError, ValueError):
+        pass
 
 
 class SubprocessRepairRunner:
@@ -495,6 +560,14 @@ class SubprocessRepairRunner:
                 wait_status = kernel32.WaitForSingleObject(process_handle, 25)
                 if wait_status == 0:
                     break
+                if wait_status == 0xFFFFFFFF:
+                    error = ctypes.get_last_error()
+                    return CommandResult(
+                        args,
+                        None,
+                        stderr=f"wait-failed-{error}",
+                        duration_ms=(time.monotonic() - started) * 1000,
+                    )
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     kernel32.TerminateProcess(process_handle, 1)
@@ -613,6 +686,22 @@ class SubprocessRepairRunner:
                 duration_ms=(time.monotonic() - started) * 1000,
             )
 
+        stdout_pipe = getattr(process, "stdout", None)
+        stderr_pipe = getattr(process, "stderr", None)
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        readers: list[threading.Thread] = []
+        for pipe, sink in ((stdout_pipe, stdout_chunks), (stderr_pipe, stderr_chunks)):
+            if pipe is not None:
+                reader = threading.Thread(
+                    target=_drain_repair_stream,
+                    args=(pipe, sink),
+                    daemon=True,
+                    name="repair-pipe-drain",
+                )
+                reader.start()
+                readers.append(reader)
+
         deadline = started + timeout
         cancelled = False
         timed_out = False
@@ -625,15 +714,46 @@ class SubprocessRepairRunner:
                 timed_out = True
                 _kill_process(process)
                 break
-            time.sleep(0.025)
-        try:
-            stdout, stderr = process.communicate(timeout=0.25)
-        except subprocess.TimeoutExpired:
-            _kill_process(process)
+            if cancel_event is not None:
+                cancel_event.wait(0.025)
+            else:
+                time.sleep(0.025)
+
+        if readers:
+            if process.poll() is None and hasattr(process, "wait"):
+                try:
+                    process.wait(timeout=0.25)
+                except (OSError, subprocess.TimeoutExpired):
+                    _kill_process(process)
+                    try:
+                        process.wait(timeout=0.25)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            for reader in readers:
+                reader.join(timeout=0.25)
+            for pipe, reader in zip((stdout_pipe, stderr_pipe), readers, strict=False):
+                if pipe is not None and not reader.is_alive():
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            stdout = "".join(stdout_chunks)
+            stderr = "".join(stderr_chunks)
+        else:
             try:
-                stdout, stderr = process.communicate(timeout=0.5)
+                stdout, stderr = process.communicate(timeout=0.25)
             except subprocess.TimeoutExpired:
-                stdout, stderr = "", "process-tree-did-not-exit"
+                _kill_process(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    for pipe in (stdout_pipe, stderr_pipe):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    stdout, stderr = "", "process-tree-did-not-exit"
         return CommandResult(
             command,
             process.returncode,
@@ -707,27 +827,43 @@ def _flush_preview(system: str) -> tuple[tuple[str, ...], ...]:
     return (("resolvectl", "flush-caches"),)
 
 
+def _is_linux_networkd_managed(interface_name: str) -> bool:
+    try:
+        interface_index = socket.if_nametoindex(interface_name)
+    except OSError:
+        return False
+    return (
+        interface_index > 0
+        and Path(f"/run/systemd/netif/links/{interface_index}").exists()
+    )
+
+
 def _renew_preview(
     system: str, interface: NetworkInterface | str
-) -> tuple[tuple[str, ...], ...]:
+) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
     name = interface.name if isinstance(interface, NetworkInterface) else interface
     if system == "windows":
         stable_id = (
             interface.stable_id if isinstance(interface, NetworkInterface) else ""
         )
-        return ((_WINDOWS_HELPER, "renew_dhcp", name, stable_id or ""),)
+        return (((_WINDOWS_HELPER, "renew_dhcp", name, stable_id or ""),), ())
     if system == "darwin":
         return (
             (
-                "/usr/bin/osascript",
-                "-l",
-                "JavaScript",
-                "-e",
-                _MACOS_DHCP_REFRESH_SCRIPT,
-                name,
+                (
+                    "/usr/bin/osascript",
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    _MACOS_DHCP_REFRESH_SCRIPT,
+                    name,
+                ),
             ),
+            (),
         )
-    return (("networkctl", "renew", name),)
+    if isinstance(interface, NetworkInterface) and interface.connection_uuid:
+        return _reconnect_preview("linux", interface)
+    return ((("networkctl", "renew", name),), ())
 
 
 def _reconnect_preview(
@@ -739,19 +875,12 @@ def _reconnect_preview(
             (
                 (
                     _WINDOWS_HELPER,
-                    "adapter_disable",
+                    "adapter_reconnect",
                     interface.name,
                     interface.stable_id or "",
                 ),
             ),
-            (
-                (
-                    _WINDOWS_HELPER,
-                    "adapter_enable",
-                    interface.name,
-                    interface.stable_id or "",
-                ),
-            ),
+            (),
         )
     if system == "darwin":
         service = interface.service_name or "<network-service>"
@@ -879,6 +1008,17 @@ def list_repair_actions(
                 else "DHCP could not be confirmed for the selected interface"
             )
         )
+        renew_commands, renew_rollback = _renew_preview(system, interface)
+        linux_renew_reason = None
+        if (
+            system == "linux"
+            and not interface.connection_uuid
+            and not _is_linux_networkd_managed(interface.name)
+        ):
+            linux_renew_reason = (
+                "the active NetworkManager connection UUID could not be identified"
+            )
+        renew_blocked_reason = disruptive_reason or dhcp_reason or linux_renew_reason
         actions.extend(
             (
                 RepairAction(
@@ -889,11 +1029,12 @@ def list_repair_actions(
                     interface.name,
                     system,
                     interface.name,
-                    eligible=not (disruptive_reason or dhcp_reason),
-                    blocked_reason=disruptive_reason or dhcp_reason,
+                    eligible=not renew_blocked_reason,
+                    blocked_reason=renew_blocked_reason,
                     requires_elevation=True,
                     impact=RepairImpact.MEDIUM,
-                    command_preview=_renew_preview(system, interface),
+                    command_preview=renew_commands,
+                    rollback_preview=renew_rollback,
                 ),
             )
         )
@@ -1129,31 +1270,69 @@ def _normalized_ca_pem(material: bytes) -> tuple[bytes, bytes]:
     return pem, der
 
 
+def _der_contains_fortinet_untrusted(der: bytes) -> bool:
+    """Detect ``Fortinet_CA_Untrusted`` in DER string fields including BMPString."""
+
+    needle_ascii = b"fortinet_ca_untrusted"
+    needle_utf16be = "fortinet_ca_untrusted".encode("utf-16-be")
+
+    def visit(blob: bytes, depth: int = 0) -> bool:
+        if depth > 16:
+            return False
+        for tag, value in _der_tlvs(blob):
+            if tag & 0x20:
+                if visit(value, depth + 1):
+                    return True
+                continue
+            if needle_ascii in value.lower() or needle_utf16be in value.lower():
+                return True
+            if tag == 0x1E:  # BMPString (UTF-16BE)
+                text = value.decode("utf-16-be", errors="ignore").casefold()
+            elif tag == 0x1C:  # UniversalString (UTF-32BE)
+                text = value.decode("utf-32-be", errors="ignore").casefold()
+            else:
+                text = value.decode("utf-8", errors="ignore").casefold()
+            if "fortinet_ca_untrusted" in text:
+                return True
+        return False
+
+    try:
+        return visit(der)
+    except ValueError:
+        return False
+
+
 def _store_app_ca(material: bytes, directory: Path) -> str:
     directory = directory.expanduser().resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = hashlib.sha256(material).hexdigest()
     destination = directory / f"{digest}.pem"
-    try:
-        descriptor = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
-        )
-    except FileExistsError:
+    if destination.exists():
         if destination.is_file() and destination.read_bytes() == material:
             return str(destination)
-        raise ValueError(
-            "stored CA fingerprint collision or modified CA file"
-        ) from None
+        raise ValueError("stored CA fingerprint collision or modified CA file")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{digest}.",
+        suffix=".tmp",
+        dir=str(directory),
+    )
+    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as stream:
             stream.write(material)
             stream.flush()
             os.fsync(stream.fileno())
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+        if destination.exists():
+            if destination.is_file() and destination.read_bytes() == material:
+                return str(destination)
+            raise ValueError("stored CA fingerprint collision or modified CA file")
+        os.replace(tmp_path, destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return str(destination)
 
 
@@ -1173,13 +1352,23 @@ def _validate_app_ca(
         or "fortinet_ca_untrusted" in str(path).casefold()
     ):
         raise ValueError("Fortinet_CA_Untrusted must never be trusted")
-    normalized, _der = _normalized_ca_pem(material)
-    try:
-        certificate_description = str(
-            ssl._ssl._test_decode_cert(str(path))  # type: ignore[attr-defined]
-        ).casefold()
-    except (AttributeError, OSError, ssl.SSLError, ValueError):
-        certificate_description = ""
+    normalized, der = _normalized_ca_pem(material)
+    if _der_contains_fortinet_untrusted(der):
+        raise ValueError("Fortinet_CA_Untrusted must never be trusted")
+    certificate_description = ""
+    if hasattr(getattr(ssl, "_ssl", None), "_test_decode_cert"):
+        fd, tmp_name = tempfile.mkstemp(prefix=".varedura-ca-check-", suffix=".pem")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(normalized)
+            certificate_description = str(
+                ssl._ssl._test_decode_cert(str(tmp_path))  # type: ignore[attr-defined]
+            ).casefold()
+        except (AttributeError, OSError, ssl.SSLError, ValueError):
+            certificate_description = ""
+        finally:
+            tmp_path.unlink(missing_ok=True)
     if "fortinet_ca_untrusted" in certificate_description:
         raise ValueError("Fortinet_CA_Untrusted must never be trusted")
     ssl.create_default_context(cadata=normalized.decode("ascii"))
@@ -1300,14 +1489,12 @@ class RepairExecutor:
                 elevated=True,
             )
             return self._command_status(result), (result,), False, None
-        try:
-            interface_index = socket.if_nametoindex(action.interface)
-        except OSError:
-            interface_index = -1
-        managed_by_networkd = (
-            interface_index > 0
-            and Path(f"/run/systemd/netif/links/{interface_index}").exists()
-        )
+        interface = report.snapshot.selected_interface
+        if interface is not None and interface.connection_uuid:
+            # NetworkManager has no standalone DHCP-renew verb.  Its protected
+            # reconnect path is used and always attempts to restore the device.
+            return self._execute_reconnect(action, report, cancel_event)
+        managed_by_networkd = _is_linux_networkd_managed(action.interface)
         if self.command_exists("networkctl") and managed_by_networkd:
             result = self._run(
                 ("networkctl", "renew", action.interface),
@@ -1316,9 +1503,12 @@ class RepairExecutor:
                 elevated=True,
             )
             return self._command_status(result), (result,), False, None
-        # NetworkManager has no standalone DHCP-renew verb.  Its protected
-        # reconnect path is used and always attempts to restore the device.
-        return self._execute_reconnect(action, report, cancel_event)
+        failure = CommandResult(
+            ("networkctl", "renew", action.interface),
+            None,
+            stderr="active-networkmanager-connection-uuid-unavailable",
+        )
+        return RepairStatus.BLOCKED, (failure,), False, None
 
     def _execute_reconnect(
         self,
@@ -1356,11 +1546,39 @@ class RepairExecutor:
                 )
             except Exception as exc:
                 result = CommandResult(commands[0], None, stderr=str(exc)[:4096])
+            status = self._command_status(result)
+            if status is RepairStatus.ELEVATION_REQUIRED:
+                return status, (result,), False, None
             rollback_succeeded = (
                 None if result.cancelled or result.timed_out else result.returncode == 0
             )
             return (
-                self._command_status(result),
+                status,
+                (result,),
+                True,
+                rollback_succeeded,
+            )
+
+        if self.platform_name == "windows" or not rollback_commands:
+            raised = False
+            try:
+                result = self._run(
+                    commands[0],
+                    timeout=25.0,
+                    cancel_event=cancel_event,
+                    elevated=action.requires_elevation,
+                )
+            except Exception as exc:
+                raised = True
+                result = CommandResult(commands[0], None, stderr=str(exc)[:4096])
+            status = self._command_status(result)
+            if raised or status is RepairStatus.ELEVATION_REQUIRED:
+                return status, (result,), False, None
+            rollback_succeeded = (
+                None if result.cancelled or result.timed_out else result.returncode == 0
+            )
+            return (
+                status,
                 (result,),
                 True,
                 rollback_succeeded,
@@ -1387,24 +1605,25 @@ class RepairExecutor:
             results.append(first)
             status = self._command_status(first)
         finally:
-            rollback_attempted = True
-            # Restoration ignores user cancellation: once an adapter may have
-            # been disabled, re-enabling it is the mandatory rollback.
-            try:
-                rollback = self._run(
-                    rollback_commands[0],
-                    timeout=25.0,
-                    cancel_event=None,
-                    elevated=action.requires_elevation,
-                )
-            except Exception as exc:
-                rollback = CommandResult(
-                    rollback_commands[0],
-                    None,
-                    stderr=str(exc)[:4096],
-                )
-            results.append(rollback)
-            rollback_succeeded = rollback.returncode == 0
+            if status is not RepairStatus.ELEVATION_REQUIRED:
+                rollback_attempted = True
+                # Restoration ignores user cancellation: once an adapter may have
+                # been disabled, re-enabling it is the mandatory rollback.
+                try:
+                    rollback = self._run(
+                        rollback_commands[0],
+                        timeout=25.0,
+                        cancel_event=None,
+                        elevated=action.requires_elevation,
+                    )
+                except Exception as exc:
+                    rollback = CommandResult(
+                        rollback_commands[0],
+                        None,
+                        stderr=str(exc)[:4096],
+                    )
+                results.append(rollback)
+                rollback_succeeded = rollback.returncode == 0
         if status is RepairStatus.SUCCEEDED and not rollback_succeeded:
             status = self._command_status(results[-1])
         return status, tuple(results), rollback_attempted, rollback_succeeded
@@ -1616,125 +1835,119 @@ class RepairExecutor:
         rollback_succeeded: bool | None = None
         app_ca_file = None
         try:
-            if action.kind is RepairKind.REFRESH_STATUS:
-                status = RepairStatus.SUCCEEDED
-            elif action.kind is RepairKind.OPEN_CAPTIVE_PORTAL:
-                portal = _portal_url(report)
-                status = (
-                    RepairStatus.SUCCEEDED
-                    if portal and self.browser_open(portal)
-                    else RepairStatus.FAILED
+            try:
+                if action.kind is RepairKind.REFRESH_STATUS:
+                    status = RepairStatus.SUCCEEDED
+                elif action.kind is RepairKind.OPEN_CAPTIVE_PORTAL:
+                    portal = _portal_url(report)
+                    status = (
+                        RepairStatus.SUCCEEDED
+                        if portal and self.browser_open(portal)
+                        else RepairStatus.FAILED
+                    )
+                elif action.kind is RepairKind.FLUSH_DNS:
+                    status, commands, rollback_attempted, rollback_succeeded = (
+                        self._execute_flush(action, cancel_event)
+                    )
+                elif action.kind is RepairKind.RENEW_DHCP:
+                    status, commands, rollback_attempted, rollback_succeeded = (
+                        self._execute_renew(action, report, cancel_event)
+                    )
+                elif action.kind is RepairKind.RECONNECT_INTERFACE:
+                    status, commands, rollback_attempted, rollback_succeeded = (
+                        self._execute_reconnect(action, report, cancel_event)
+                    )
+                elif action.kind is RepairKind.ENABLE_WIFI:
+                    status, commands, rollback_attempted, rollback_succeeded = (
+                        self._execute_wifi(action, cancel_event)
+                    )
+                elif action.kind is RepairKind.CONFIGURE_APP_CA:
+                    assert action.ca_file is not None
+                    app_ca_file = _validate_app_ca(
+                        action.ca_file,
+                        store_directory=self.ca_store_directory,
+                    )
+                    status = RepairStatus.SUCCEEDED
+                else:  # pragma: no cover - StrEnum exhaustiveness guard
+                    status = RepairStatus.BLOCKED
+            except Exception as exc:
+                return self._result(
+                    action,
+                    RepairStatus.FAILED,
+                    str(exc)[:4096],
+                    started,
+                    commands=commands,
+                    rollback_attempted=rollback_attempted,
+                    rollback_succeeded=rollback_succeeded,
                 )
-            elif action.kind is RepairKind.FLUSH_DNS:
-                status, commands, rollback_attempted, rollback_succeeded = (
-                    self._execute_flush(action, cancel_event)
+
+            post_report = None
+            if (
+                status is RepairStatus.SUCCEEDED
+                and action.kind is RepairKind.CONFIGURE_APP_CA
+                and self.post_test is None
+            ):
+                return self._result(
+                    action,
+                    RepairStatus.POSTCHECK_FAILED,
+                    "The CA was validated but no post-test was available to confirm it.",
+                    started,
+                    app_ca_file=None,
                 )
-            elif action.kind is RepairKind.RENEW_DHCP:
-                status, commands, rollback_attempted, rollback_succeeded = (
-                    self._execute_renew(action, report, cancel_event)
-                )
-            elif action.kind is RepairKind.RECONNECT_INTERFACE:
-                status, commands, rollback_attempted, rollback_succeeded = (
-                    self._execute_reconnect(action, report, cancel_event)
-                )
-            elif action.kind is RepairKind.ENABLE_WIFI:
-                status, commands, rollback_attempted, rollback_succeeded = (
-                    self._execute_wifi(action, cancel_event)
-                )
-            elif action.kind is RepairKind.CONFIGURE_APP_CA:
-                assert action.ca_file is not None
-                app_ca_file = _validate_app_ca(
-                    action.ca_file,
-                    store_directory=self.ca_store_directory,
-                )
-                status = RepairStatus.SUCCEEDED
-            else:  # pragma: no cover - StrEnum exhaustiveness guard
-                status = RepairStatus.BLOCKED
-        except Exception as exc:
-            if mutation_locked:
-                _REPAIR_MUTATION_LOCK.release()
+            if status is RepairStatus.SUCCEEDED and self.post_test is not None:
+                try:
+                    post_report = self.post_test()
+                except Exception as exc:
+                    return self._result(
+                        action,
+                        RepairStatus.POSTCHECK_FAILED,
+                        f"The action completed, but the post-test failed: {exc}",
+                        started,
+                        commands=commands,
+                        rollback_attempted=rollback_attempted,
+                        rollback_succeeded=rollback_succeeded,
+                        app_ca_file=None,
+                    )
+                postcheck_bad = bool(post_report.cancelled or post_report.timed_out)
+                if action.kind is RepairKind.CONFIGURE_APP_CA:
+                    postcheck_bad = postcheck_bad or post_report.state not in {
+                        NetworkState.ONLINE,
+                        NetworkState.ONLINE_MANAGED,
+                    }
+                if postcheck_bad:
+                    return self._result(
+                        action,
+                        RepairStatus.POSTCHECK_FAILED,
+                        "The action completed, but the post-test did not confirm connectivity.",
+                        started,
+                        commands=commands,
+                        rollback_attempted=rollback_attempted,
+                        rollback_succeeded=rollback_succeeded,
+                        post_report=post_report,
+                        app_ca_file=None,
+                    )
+
+            messages = {
+                RepairStatus.SUCCEEDED: "The action completed and no broader settings were changed.",
+                RepairStatus.CANCELLED: "The action was cancelled.",
+                RepairStatus.ELEVATION_REQUIRED: "A one-shot elevated helper is required.",
+                RepairStatus.BLOCKED: "The action is unavailable on this system.",
+                RepairStatus.FAILED: "The action failed; no additional repair was attempted.",
+            }
             return self._result(
                 action,
-                RepairStatus.FAILED,
-                str(exc)[:4096],
+                status,
+                messages.get(status, "The action did not complete."),
                 started,
                 commands=commands,
                 rollback_attempted=rollback_attempted,
                 rollback_succeeded=rollback_succeeded,
+                post_report=post_report,
+                app_ca_file=app_ca_file,
             )
-
-        post_report = None
-        if (
-            status is RepairStatus.SUCCEEDED
-            and action.kind is RepairKind.CONFIGURE_APP_CA
-            and self.post_test is None
-        ):
+        finally:
             if mutation_locked:
                 _REPAIR_MUTATION_LOCK.release()
-            return self._result(
-                action,
-                RepairStatus.POSTCHECK_FAILED,
-                "The CA was validated but no post-test was available to confirm it.",
-                started,
-                app_ca_file=None,
-            )
-        if status is RepairStatus.SUCCEEDED and self.post_test is not None:
-            try:
-                post_report = self.post_test()
-            except Exception as exc:
-                if mutation_locked:
-                    _REPAIR_MUTATION_LOCK.release()
-                return self._result(
-                    action,
-                    RepairStatus.POSTCHECK_FAILED,
-                    f"The action completed, but the post-test failed: {exc}",
-                    started,
-                    commands=commands,
-                    rollback_attempted=rollback_attempted,
-                    rollback_succeeded=rollback_succeeded,
-                    app_ca_file=app_ca_file,
-                )
-            postcheck_bad = bool(post_report.cancelled or post_report.timed_out)
-            if action.kind is RepairKind.CONFIGURE_APP_CA:
-                postcheck_bad = postcheck_bad or post_report.state not in {
-                    NetworkState.ONLINE,
-                    NetworkState.ONLINE_MANAGED,
-                }
-            if postcheck_bad:
-                if mutation_locked:
-                    _REPAIR_MUTATION_LOCK.release()
-                return self._result(
-                    action,
-                    RepairStatus.POSTCHECK_FAILED,
-                    "The action completed, but the post-test did not confirm connectivity.",
-                    started,
-                    commands=commands,
-                    rollback_attempted=rollback_attempted,
-                    rollback_succeeded=rollback_succeeded,
-                    post_report=post_report,
-                    app_ca_file=None,
-                )
-
-        messages = {
-            RepairStatus.SUCCEEDED: "The action completed and no broader settings were changed.",
-            RepairStatus.CANCELLED: "The action was cancelled.",
-            RepairStatus.ELEVATION_REQUIRED: "A one-shot elevated helper is required.",
-            RepairStatus.BLOCKED: "The action is unavailable on this system.",
-            RepairStatus.FAILED: "The action failed; no additional repair was attempted.",
-        }
-        if mutation_locked:
-            _REPAIR_MUTATION_LOCK.release()
-        return self._result(
-            action,
-            status,
-            messages.get(status, "The action did not complete."),
-            started,
-            commands=commands,
-            rollback_attempted=rollback_attempted,
-            rollback_succeeded=rollback_succeeded,
-            post_report=post_report,
-            app_ca_file=app_ca_file,
-        )
 
 
 __all__ = [

@@ -416,9 +416,14 @@ class PingScheduler:
 
     def next_wake_delay(self, *, maximum: float = 0.25) -> float:
         with self._lock:
-            if not self._states:
+            pending_dues = [
+                state.next_due
+                for state in self._states.values()
+                if not state.in_flight
+            ]
+            if not pending_dues:
                 return maximum
-            due = min(state.next_due for state in self._states.values())
+            due = min(pending_dues)
         return max(0.01, min(maximum, due - self._clock()))
 
     def start(

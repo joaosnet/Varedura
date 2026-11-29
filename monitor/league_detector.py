@@ -212,23 +212,51 @@ def _default_process_iter() -> Iterable[Any]:
     )
 
 
+def _basename_cf(value: str) -> str:
+    return value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+
+
 def _is_game_process(
     name: str, executable: str = "", cmdline: Iterable[str] = ()
 ) -> bool:
-    candidates = {name.replace("\\", "/").rsplit("/", 1)[-1].casefold()}
-    if executable:
-        candidates.add(executable.replace("\\", "/").rsplit("/", 1)[-1].casefold())
-    for argument in cmdline:
-        candidate = str(argument).replace("\\", "/").rsplit("/", 1)[-1].casefold()
-        if candidate:
-            candidates.add(candidate)
+    identities: set[str] = set()
+    name_cf = _basename_cf(name) if name else ""
+    if name_cf:
+        identities.add(name_cf)
+    exe_cf = _basename_cf(executable) if executable else ""
+    if exe_cf:
+        identities.add(exe_cf)
+    args = [str(argument) for argument in cmdline if str(argument)]
+    cmd0_cf = _basename_cf(args[0]) if args else ""
+    if cmd0_cf:
+        identities.add(cmd0_cf)
+    if any("wine" in token or "proton" in token for token in (name_cf, exe_cf, cmd0_cf)):
+        wine_target = next(
+            (
+                _basename_cf(arg)
+                for arg in args[1:]
+                if not arg.startswith("-") and arg.casefold().endswith(".exe")
+            ),
+            None,
+        )
+        if wine_target is None:
+            wine_target = next(
+                (
+                    _basename_cf(arg)
+                    for arg in args[1:]
+                    if not arg.startswith("-") and arg.casefold() not in {"start", "/unix"}
+                ),
+                None,
+            )
+        if wine_target:
+            identities.add(wine_target)
     if any(
-        marker in candidate
-        for candidate in candidates
+        marker in identity
+        for identity in identities
         for marker in ("riotclient", "leagueclient", "crashhandler", "renderer")
     ):
         return False
-    return bool(candidates & _GAME_PROCESS_NAMES)
+    return bool(identities & _GAME_PROCESS_NAMES)
 
 
 def _remote_address(connection: Any) -> tuple[str, int] | None:
@@ -286,6 +314,7 @@ class LeagueMatchDetector:
         self._generation = 0
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._run_stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -295,7 +324,11 @@ class LeagueMatchDetector:
 
     def poll(self) -> LeagueDetectionResult:
         """Perform one bounded Live API check followed by passive socket reading."""
+        return self._poll_with_stop_event(None)
 
+    def _poll_with_stop_event(
+        self, stop_event: threading.Event | None
+    ) -> LeagueDetectionResult:
         if self._system not in {"windows", "darwin", "linux"}:
             return LeagueDetectionResult(
                 LeagueDetectorState.UNSUPPORTED,
@@ -319,7 +352,9 @@ class LeagueMatchDetector:
                 self._session_id = self._session_id_factory()
                 self._candidate_key = None
                 self._stable_samples = 0
-        candidates, permission_denied, unavailable, incomplete = self._scan_candidates()
+        candidates, permission_denied, unavailable, incomplete = self._scan_candidates(
+            stop_event
+        )
         if unavailable:
             return LeagueDetectionResult(
                 LeagueDetectorState.UNSUPPORTED,
@@ -380,13 +415,15 @@ class LeagueMatchDetector:
                 )
                 if current_key != candidate.stability_key:
                     self._generation += 1
+                    if self._session_id is None:
+                        self._session_id = self._session_id_factory()
                     self._endpoint = LeagueEndpoint(
                         host=candidate.host,
                         port=candidate.port,
                         pid=candidate.pid,
                         process_name=candidate.process_name,
                         process_create_time=candidate.process_create_time,
-                        session_id=self._session_id or self._session_id_factory(),
+                        session_id=self._session_id,
                         generation=self._generation,
                         experimental=self._system == "linux",
                     )
@@ -460,6 +497,7 @@ class LeagueMatchDetector:
 
     def _scan_candidates(
         self,
+        stop_event: threading.Event | None = None,
     ) -> tuple[list[LeagueCandidate], bool, bool, bool]:
         try:
             import psutil
@@ -472,7 +510,9 @@ class LeagueMatchDetector:
         try:
             processes = self._process_iter()
             for process in processes:
-                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                if (
+                    stop_event is not None and stop_event.is_set()
+                ) or time.monotonic() >= deadline:
                     incomplete = True
                     break
                 info = getattr(process, "info", {}) or {}
@@ -551,17 +591,19 @@ class LeagueMatchDetector:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._stop_event.clear()
+            stop_event = threading.Event()
+            self._run_stop_event = stop_event
+            self._stop_event = stop_event
 
             def loop() -> None:
                 next_poll = time.monotonic()
                 period = max(0.25, interval)
-                while not self._stop_event.is_set():
+                while not stop_event.is_set():
                     delay = next_poll - time.monotonic()
-                    if delay > 0 and self._stop_event.wait(delay):
+                    if delay > 0 and stop_event.wait(delay):
                         break
-                    result = self.poll()
-                    if self._stop_event.is_set():
+                    result = self._poll_with_stop_event(stop_event)
+                    if stop_event.is_set():
                         break
                     try:
                         callback(result)
@@ -577,10 +619,18 @@ class LeagueMatchDetector:
             self._thread.start()
 
     def stop(self, *, wait: bool = True) -> None:
-        self._stop_event.set()
-        thread = self._thread
+        with self._lock:
+            if self._run_stop_event is not None:
+                self._run_stop_event.set()
+            else:
+                self._stop_event.set()
+            thread = self._thread
         if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        with self._lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+                self._run_stop_event = None
 
 
 __all__ = [

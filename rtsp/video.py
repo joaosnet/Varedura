@@ -6,10 +6,13 @@ import json
 import re
 import shutil
 import subprocess
+import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from rtsp.log import obter_logger, redact_sensitive
 from varedura.termux_env import is_android, open_file_or_url
@@ -75,13 +78,39 @@ def _achar_exe(nome_familia: str, nomes_path: list[str]) -> str | None:
     return None
 
 
+def _vlc_android_instalado() -> bool:
+    """Verifica via PackageManager (pm) se org.videolan.vlc está instalado."""
+    pm = shutil.which("pm") or ("/system/bin/pm" if Path("/system/bin/pm").exists() else None)
+    if not pm:
+        return True
+    try:
+        proc = subprocess.run(
+            [pm, "path", "org.videolan.vlc"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    out = (proc.stdout or "").lower()
+    err = (proc.stderr or "").lower()
+    if "securityexception" in err:
+        return True
+    return proc.returncode == 0 and "package:" in out
+
+
 def detectar_player() -> tuple[str, str] | None:
     """Retorna (familia, caminho_exe) do primeiro player disponível, ou None."""
     ordem = _PREFERENCIA_ANDROID + _PREFERENCIA if is_android() else _PREFERENCIA
     for familia, nomes in ordem:
         exe = _achar_exe(familia, nomes)
-        if exe:
-            return (familia, exe)
+        if not exe:
+            continue
+        if familia == "vlc-android" and not _vlc_android_instalado():
+            continue
+        return (familia, exe)
     return None
 
 
@@ -114,6 +143,8 @@ def _montar_comando(
     # ffplay
     return [
         exe,
+        "-loglevel", "error",
+        "-nostats",
         "-rtsp_transport", "tcp",
         "-x", str(largura),
         "-y", str(altura),
@@ -294,7 +325,10 @@ def _validar_stream_ffmpeg(url: str, timeout: float) -> InfoStream:
     except OSError as exc:
         _log.error("ffmpeg erro ao executar (%s): %s", url, exc)
         return InfoStream(
-            url, False, mensagem=f"Erro ao executar ffmpeg: {exc}", erro_tipo=ERRO_FERRAMENTA
+            url,
+            False,
+            mensagem=redact_sensitive(f"Erro ao executar ffmpeg: {exc}"),
+            erro_tipo=ERRO_FERRAMENTA,
         )
 
     stderr = proc.stderr or ""
@@ -363,7 +397,10 @@ def validar_stream(url: str, timeout: float = 10.0) -> InfoStream:
     except OSError as exc:
         _log.error("ffprobe erro ao executar (%s): %s", url, exc)
         return InfoStream(
-            url, False, mensagem=f"Erro ao executar ffprobe: {exc}", erro_tipo=ERRO_FERRAMENTA
+            url,
+            False,
+            mensagem=redact_sensitive(f"Erro ao executar ffprobe: {exc}"),
+            erro_tipo=ERRO_FERRAMENTA,
         )
 
     if proc.returncode != 0:
@@ -471,6 +508,55 @@ def descobrir_stream(
     return None
 
 
+_STDERR_DRAINERS: WeakKeyDictionary[
+    subprocess.Popen, tuple[threading.Thread, deque[str]]
+] = WeakKeyDictionary()
+
+
+def _drain_stderr(stream: Any, linhas: deque[str]) -> None:
+    """Drena stderr continuamente para evitar deadlock de pipe e fecha o FD."""
+    try:
+        for raw in stream:
+            txt = raw.strip()
+            if txt:
+                linhas.append(txt)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _spawn_player(
+    familia: str, exe: str, url: str, titulo: str | None, largura: int, altura: int
+) -> subprocess.Popen:
+    cmd = _montar_comando(familia, exe, url, titulo, largura, altura)
+    _log.info("Abrindo no %s (%s): %s", familia, exe, redact_sensitive(url))
+    capture_err = familia in ("ffplay", "termux-open")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if capture_err else subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if capture_err and proc.stderr is not None:
+        linhas: deque[str] = deque(maxlen=50)
+        thread = threading.Thread(
+            target=_drain_stderr,
+            args=(proc.stderr, linhas),
+            daemon=True,
+            name="rtsp-stderr-drain",
+        )
+        _STDERR_DRAINERS[proc] = (thread, linhas)
+        thread.start()
+    return proc
+
+
 def abrir_stream(
     url: str,
     titulo: str | None = None,
@@ -489,19 +575,36 @@ def abrir_stream(
         _log.error("Nenhum player encontrado (MPC-HC, ffplay ou VLC)")
         return None
     familia, exe = player
-    cmd = _montar_comando(familia, exe, url, titulo, largura, altura)
-    _log.info("Abrindo no %s (%s): %s", familia, exe, url)
-    # Players GUI (MPC/VLC) são desacoplados do terminal do Textual;
-    # ffplay e launchers Android capturam stderr para diagnóstico.
-    capture_err = familia in ("ffplay", "vlc-android", "termux-open")
-    return subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE if capture_err else subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    if familia == "mpv-tct":
+        _log.warning("mpv-tct requer terminal interativo; use o modo terminal")
+        return None
+
+    if familia == "vlc-android":
+        cmd = _montar_comando(familia, exe, url, titulo, largura, altura)
+        _log.info("Abrindo no %s (%s): %s", familia, exe, redact_sensitive(url))
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            out, err = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            return proc
+        saida = f"{out or ''}\n{err or ''}"
+        if proc.returncode != 0 or "error:" in saida.lower():
+            _log.warning("am start falhou para VLC Android: %s", redact_sensitive(saida.strip()))
+            termux_open = _achar_exe("termux-open", ["termux-open"])
+            if termux_open:
+                return _spawn_player("termux-open", termux_open, url, titulo, largura, altura)
+            return None
+        return proc
+
+    return _spawn_player(familia, exe, url, titulo, largura, altura)
 
 
 def erro_se_morreu(proc: subprocess.Popen, espera: float = 2.5) -> str | None:
@@ -515,11 +618,34 @@ def erro_se_morreu(proc: subprocess.Popen, espera: float = 2.5) -> str | None:
         proc.wait(timeout=espera)
     except subprocess.TimeoutExpired:
         return None  # ainda rodando = abriu
+
+    drainer = None
+    try:
+        drainer = _STDERR_DRAINERS.pop(proc, None)
+    except TypeError:
+        drainer = None
+
+    if drainer is not None:
+        thread, linhas_buf = drainer
+        thread.join(timeout=0.5)
+        linhas = list(linhas_buf)
+    else:
+        saida = ""
+        if getattr(proc, "stderr", None) is not None:
+            try:
+                saida = proc.stderr.read() or ""
+            finally:
+                close_fn = getattr(proc.stderr, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        linhas = [ln.strip() for ln in saida.splitlines() if ln.strip()]
+
     if proc.returncode == 0:
         return None
-    saida = (proc.stderr.read() if proc.stderr else "") or ""
-    linhas = [ln for ln in saida.splitlines() if ln.strip()]
-    erro = linhas[-1] if linhas else "player fechou imediatamente"
+    erro = redact_sensitive(linhas[-1]) if linhas else "player fechou imediatamente"
     _log.warning("player morreu: %s", erro)
     return erro
 
@@ -552,15 +678,22 @@ def salvar_snapshot(url: str, destino: str, timeout: float = 10.0) -> bool:
     cmd = [
         "ffmpeg",
         "-y",
+        "-nostdin",
         "-rtsp_transport", "tcp",
+        "-timeout", str(int(timeout * 1_000_000)),
         "-i", url,
         "-frames:v", "1",
         destino,
     ]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, timeout=timeout + 5
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout + 5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return proc.returncode == 0
+        dest = Path(destino)
+        return proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
     except (subprocess.TimeoutExpired, OSError):
         return False

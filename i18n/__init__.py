@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import json
 import locale
+import os
+import re
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -18,23 +21,54 @@ _SUPPORTED_LANGUAGES = ("pt", "en")
 _DEFAULT_LANGUAGE = "pt"
 _PREFS_FILE = Path.home() / ".varedura_lang.json"
 
+_LOCALE_ALIASES = {
+    "pt": "pt",
+    "por": "pt",
+    "portuguese": "pt",
+    "português": "pt",
+    "en": "en",
+    "eng": "en",
+    "english": "en",
+}
+
+_state_lock = threading.RLock()
 _translations: dict[str, str] = {}
 _current_language: str = _DEFAULT_LANGUAGE
 
 
+def _normalize_locale(system_locale: str | None) -> str:
+    """Normalize OS locale strings (e.g. 'English_United States', 'pt-BR.UTF-8') to supported codes."""
+    if not system_locale:
+        return ""
+    head = str(system_locale).split(".", 1)[0].split("@", 1)[0].strip()
+    if not head:
+        return ""
+    token = re.split(r"[_-]", head, maxsplit=1)[0].strip().lower()
+    return _LOCALE_ALIASES.get(token, "")
+
+
 def _detect_system_language() -> str:
     """Detect the system language and return a supported language code."""
+    candidates: list[str | None] = []
     try:
-        try:
-            system_locale = locale.getlocale()[0] or ""
-        except Exception:
-            system_locale = locale.getdefaultlocale()[0] or ""
-        lang_code = system_locale.split("_")[0].lower()
-        if lang_code in _SUPPORTED_LANGUAGES:
-            return lang_code
+        candidates.append(locale.getlocale()[0])
     except Exception:
         pass
-    return _DEFAULT_LANGUAGE
+    for env_var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(env_var)
+        if val:
+            candidates.append(val)
+    other_language = False
+    for raw in candidates:
+        lang_code = _normalize_locale(raw)
+        if lang_code in _SUPPORTED_LANGUAGES:
+            return lang_code
+        token = re.split(r"[_.@-]", str(raw or "").strip(), maxsplit=1)[0].lower()
+        if token and token not in {"c", "posix"}:
+            other_language = True
+    # Sistema num idioma sem tradução: inglês serve a mais gente que português.
+    # Sem nenhum idioma detectável (ex.: Termux sem LANG) fica o original.
+    return "en" if other_language else _DEFAULT_LANGUAGE
 
 
 def _load_preference() -> Optional[str]:
@@ -85,13 +119,16 @@ def init(language: Optional[str] = None) -> str:
     global _translations, _current_language
 
     if language and language in _SUPPORTED_LANGUAGES:
-        _current_language = language
+        chosen = language
     else:
         pref = _load_preference()
-        _current_language = pref if pref else _detect_system_language()
+        chosen = pref if pref else _detect_system_language()
 
-    _translations = _load_translations(_current_language)
-    return _current_language
+    loaded = _load_translations(chosen)
+    with _state_lock:
+        _current_language = chosen
+        _translations = loaded
+        return _current_language
 
 
 def set_language(language: str) -> str:
@@ -105,15 +142,18 @@ def set_language(language: str) -> str:
     if language not in _SUPPORTED_LANGUAGES:
         language = _DEFAULT_LANGUAGE
 
-    _current_language = language
-    _translations = _load_translations(language)
+    loaded = _load_translations(language)
+    with _state_lock:
+        _current_language = language
+        _translations = loaded
     save_preference(language)
-    return _current_language
+    return language
 
 
 def get_language() -> str:
     """Return the current language code."""
-    return _current_language
+    with _state_lock:
+        return _current_language
 
 
 def get_supported_languages() -> tuple[str, ...]:
@@ -131,13 +171,13 @@ def t(key: str, **kwargs) -> str:
     Returns:
         Translated string, or the key itself if not found.
     """
-    if not _translations:
-        init()
-
-    value = _translations.get(key, key)
+    with _state_lock:
+        if not _translations:
+            init()
+        value = _translations.get(key, key)
     if kwargs:
         try:
             return value.format(**kwargs)
-        except (KeyError, IndexError):
+        except (KeyError, IndexError, ValueError):
             return value
     return value

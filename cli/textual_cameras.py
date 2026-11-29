@@ -9,16 +9,19 @@ Originalmente um app Textual standalone (scan_rsp); fundido como uma aba.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+import asyncio
 import datetime
+import inspect
 import logging
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from rich.markup import escape
 from textual.app import ComposeResult, SuspendNotSupported
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
@@ -36,6 +39,7 @@ from textual.widgets import (
     TabbedContent,
     TabPane,
 )
+from textual.worker import WorkerState, get_current_worker
 
 from i18n import t
 
@@ -86,8 +90,25 @@ ERRO_FERRAMENTA = _UNLOADED
 ERRO_REDE = _UNLOADED
 comando_mpv_terminal = _UNLOADED
 capturar_e_abrir_snapshot = _UNLOADED
+redact_sensitive = _UNLOADED
 copy_to_clipboard = _UNLOADED
 open_file_or_url = _UNLOADED
+
+
+def _redact(value) -> str:
+    if redact_sensitive is not _UNLOADED and callable(redact_sensitive):
+        return redact_sensitive(value)
+    return str(value)
+
+
+def _worker_cancelled(stop_event: threading.Event | None = None) -> bool:
+    if stop_event is not None and stop_event.is_set():
+        return True
+    try:
+        worker = get_current_worker()
+    except Exception:
+        return False
+    return bool(worker and worker.is_cancelled)
 
 
 def _load_camera_backend() -> None:
@@ -111,6 +132,7 @@ def _load_camera_backend() -> None:
         "salvar_vault": credenciais.salvar_vault,
         "geolocalizar": geo.geolocalizar,
         "ARQUIVO_LOG": log.ARQUIVO_LOG,
+        "redact_sensitive": log.redact_sensitive,
         "Pino": mapa.Pino,
         "cor_para": mapa.cor_para,
         "render_mapa": mapa.render,
@@ -150,9 +172,21 @@ def _load_camera_backend() -> None:
     _BACKEND_LOADED = True
 
 
-# Workers da aba ficam num grupo próprio para que o `exclusive=True` do scan não
-# cancele os workers de rede/dashboard do Varedura (que vivem no grupo default).
-_GRUPO = "cameras"
+# Workers da aba ficam em grupos dedicados por operação para que `exclusive=True`
+# não cancele workers de outras sub-abas nem do restante do app Varedura.
+_GRUPO_SCAN = "cameras-scan"
+_GRUPO_RTSP = "cameras-rtsp"
+_GRUPO_PORTAS = "cameras-portas"
+_GRUPO_CARDS = "cameras-cards"
+_GRUPO_IO = "cameras-io"
+_GRUPOS_CAMERAS = {
+    _GRUPO_SCAN,
+    _GRUPO_RTSP,
+    _GRUPO_PORTAS,
+    _GRUPO_CARDS,
+    _GRUPO_IO,
+}
+_GRUPO = _GRUPO_SCAN
 
 _RADAR_FRAMES = ["◜ ", " ◝", " ◞", "◟ "]
 
@@ -553,6 +587,11 @@ class CamerasMixin:
         self._ip_externo: str | None = None
         self._regiao_focada: int | None = None
         self._cameras_rendered: bool = False
+        self._cam_state_lock = threading.RLock()
+        self._scan_stop_event: threading.Event | None = None
+        self._active_scan_worker = None
+        self._render_cards_lock: asyncio.Lock | None = None
+        self._cameras_unmounting: bool = False
 
     def _compose_cameras(self) -> ComposeResult:
         with TabbedContent(initial="tab-rede", id="cameras-subtabs"):
@@ -821,9 +860,17 @@ class CamerasMixin:
         if self._cameras_rendered:
             return
         self._cameras_rendered = True
-        self.run_worker(self._render_cards(), group=_GRUPO)
+        self.run_worker(self._render_cards(), exclusive=True, group=_GRUPO_CARDS)
 
     def _cameras_on_unmount(self) -> None:
+        self._cameras_unmounting = True
+        if self._scan_stop_event is not None:
+            self._scan_stop_event.set()
+        for grp in _GRUPOS_CAMERAS:
+            try:
+                self.workers.cancel_group(self, grp)
+            except Exception:
+                pass
         if self._radar_timer is not None:
             self._radar_timer.stop()
         for proc in self._players:
@@ -844,13 +891,13 @@ class CamerasMixin:
             else:
                 self.notify(t("rtsp.nf_informe_prefixo"), severity="warning")
         elif bid == "btn-rede-refresh":
-            self.run_worker(self._render_cards(), group=_GRUPO)
+            self.run_worker(self._render_cards(), exclusive=True, group=_GRUPO_CARDS)
         elif bid == "btn-cam-log":
             self.action_cam_log()
         elif bid == "btn-regiao-add":
-            self.run_worker(self._add_regiao(), group=_GRUPO)
+            self.run_worker(self._add_regiao(), group=_GRUPO_IO)
         elif bid.startswith("del-regiao-"):
-            self.run_worker(self._del_regiao(int(bid.rsplit("-", 1)[1])), group=_GRUPO)
+            self.run_worker(self._del_regiao(int(bid.rsplit("-", 1)[1])), group=_GRUPO_IO)
         elif bid == "btn-portas":
             self._run_portas()
         elif bid == "btn-rtsp":
@@ -904,7 +951,12 @@ class CamerasMixin:
     def _cameras_on_focus(self, event) -> None:
         wid = getattr(event, "widget", None)
         if wid is not None and wid.id and wid.id.startswith("card-regiao-"):
-            self._regiao_focada = int(wid.id.rsplit("-", 1)[1])
+            try:
+                self._regiao_focada = int(wid.id.rsplit("-", 1)[1])
+            except ValueError:
+                self._regiao_focada = None
+        else:
+            self._regiao_focada = None
 
     def _cameras_on_resize(self, width: int) -> None:
         """Sincroniza grade de cartões da aba Câmeras com a régua de largura."""
@@ -918,22 +970,32 @@ class CamerasMixin:
             pass
 
     def _cameras_on_worker_state(self, event) -> None:
-        from textual.worker import WorkerState
-
-        if getattr(event.worker, "group", None) != _GRUPO:
+        group = getattr(event.worker, "group", None)
+        if group not in _GRUPOS_CAMERAS:
             return
         if event.state is WorkerState.ERROR:
             _log.exception(
                 "Worker '%s' falhou: %s", event.worker.name, event.worker.error
             )
             self.notify(
-                t("rtsp.nf_erro_interno", erro=event.worker.error), severity="error"
+                t("rtsp.nf_erro_interno", erro=escape(_redact(event.worker.error))),
+                severity="error",
             )
-            self._parar_radar()
-            try:
-                self.query_one("#scan-feedback", Vertical).add_class("oculto")
-            except Exception:
-                pass
+            if group == _GRUPO_SCAN and event.worker is self._active_scan_worker:
+                self._parar_radar()
+                try:
+                    self.query_one("#scan-feedback", Vertical).add_class("oculto")
+                    self.sub_title = self._default_sub_title()
+                except Exception:
+                    pass
+        elif event.state is WorkerState.CANCELLED:
+            if group == _GRUPO_SCAN and event.worker is self._active_scan_worker:
+                self._parar_radar()
+                try:
+                    self.query_one("#scan-feedback", Vertical).add_class("oculto")
+                    self.sub_title = self._default_sub_title()
+                except Exception:
+                    pass
 
     # ---- Actions (bindings delete/l, escopadas à aba Câmeras) ----
     async def action_cam_del_regiao(self) -> None:
@@ -947,6 +1009,12 @@ class CamerasMixin:
 
     def action_cam_log(self) -> None:
         import os
+
+        try:
+            if self.query_one("#main-tabs", TabbedContent).active != "cameras":
+                return
+        except Exception:
+            pass
 
         if ARQUIVO_LOG is _UNLOADED:
             _load_camera_backend()
@@ -976,24 +1044,30 @@ class CamerasMixin:
     # ------------------------------------------------------------------ #
     # Helpers                                                            #
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _format_host(host: str) -> str:
+        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+            return f"[{host}]"
+        return host
+
     def _monta_url(self, host: str, path: str, user, pwd, porta: int = 554) -> str:
         cred = ""
-        if user:
-            cred = quote(user, safe="")
+        if user or pwd:
+            cred = quote(user or "", safe="")
             if pwd:
                 cred += ":" + quote(pwd, safe="")
             cred += "@"
         caminho = path if path.startswith("/") or not path else f"/{path}"
-        return f"rtsp://{cred}{host}:{porta}{caminho}"
+        return f"rtsp://{cred}{self._format_host(host)}:{porta}{caminho}"
 
     def _com_credenciais(self, url: str, user, pwd) -> str:
-        if not user:
+        if not user and not pwd:
             return url
         p = urlsplit(url)
-        userinfo = quote(user, safe="")
+        userinfo = quote(user or "", safe="")
         if pwd:
             userinfo += ":" + quote(pwd, safe="")
-        host = p.hostname or ""
+        host = self._format_host(p.hostname or "")
         netloc = f"{userinfo}@{host}" + (f":{p.port}" if p.port else "")
         return urlunsplit((p.scheme, netloc, p.path, p.query, p.fragment))
 
@@ -1006,7 +1080,7 @@ class CamerasMixin:
         return par.usuario or t("rtsp.sem_auth")
 
     def _lancar_player(self, url: str, ip: str | None = None) -> None:
-        _log.info("Usuário pediu para abrir: %s", ip or url)
+        _log.info("Usuário pediu para abrir: %s", ip or _redact(url))
         player = detectar_player()
         proc = abrir_stream(url, titulo=ip)
         if proc is None:
@@ -1015,14 +1089,14 @@ class CamerasMixin:
         self._players.append(proc)
         nome = player[0] if player else "player"
         self.notify(t("rtsp.nf_abrindo", alvo=ip or t("rtsp.stream"), player=nome))
-        self.run_worker(lambda: self._vigia_player(proc, ip), thread=True, group=_GRUPO)
+        self.run_worker(lambda: self._vigia_player(proc, ip), thread=True, group=_GRUPO_IO)
 
     def _vigia_player(self, proc, ip) -> None:
         erro = erro_se_morreu(proc)
-        if erro:
+        if erro and not _worker_cancelled():
             self.call_from_thread(
                 self.notify,
-                t("rtsp.nf_player_falhou", alvo=ip or t("rtsp.stream"), erro=erro),
+                t("rtsp.nf_player_falhou", alvo=ip or t("rtsp.stream"), erro=escape(_redact(erro))),
                 severity="error",
             )
 
@@ -1038,7 +1112,8 @@ class CamerasMixin:
         except Exception:
             self.notify(t("rtsp.nf_selecione_camera"), severity="warning")
             return None
-        url = self._urls_rede.get(str(chave or ""))
+        with self._cam_state_lock:
+            url = self._urls_rede.get(str(chave or ""))
         if not url:
             self.notify(t("rtsp.nf_selecione_camera"), severity="warning")
             return None
@@ -1050,7 +1125,7 @@ class CamerasMixin:
             self.notify(t("rtsp.nf_informe_url"), severity="warning")
             return None
         user = self.query_one("#rtsp-user", Input).value.strip() or None
-        pwd = self.query_one("#rtsp-pass", Input).value.strip() or None
+        pwd = self.query_one("#rtsp-pass", Input).value or None
         return self._com_credenciais(url, user, pwd)
 
     def _abrir_mpv_terminal(self, url: str) -> None:
@@ -1059,16 +1134,12 @@ class CamerasMixin:
             self.notify(t("rtsp.nf_mpv_missing"), severity="error")
             return
         try:
-            ctx = self.suspend()
-        except Exception:
-            ctx = nullcontext()
-        try:
-            with ctx:
+            with self.suspend():
                 subprocess.run(cmd)
         except SuspendNotSupported:
-            subprocess.run(cmd, stdin=subprocess.DEVNULL)
+            self.notify(t("rtsp.nf_nenhum_player"), severity="warning")
         except OSError as exc:
-            self.notify(str(exc), severity="error")
+            self.notify(escape(_redact(exc)), severity="error")
 
     def _capturar_snapshot(self, url: str, label: str = "cam") -> None:
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label).strip("_") or "cam"
@@ -1077,18 +1148,20 @@ class CamerasMixin:
 
         def _worker() -> None:
             ok, detail = capturar_e_abrir_snapshot(url, destino)
+            if _worker_cancelled():
+                return
             if ok:
                 self.call_from_thread(
-                    self.notify, t("rtsp.nf_snapshot_ok", path=detail)
+                    self.notify, t("rtsp.nf_snapshot_ok", path=escape(detail))
                 )
             else:
                 self.call_from_thread(
                     self.notify,
-                    t("rtsp.nf_snapshot_fail", erro=detail),
+                    t("rtsp.nf_snapshot_fail", erro=escape(_redact(detail))),
                     severity="error",
                 )
 
-        self.run_worker(_worker, thread=True, group=_GRUPO)
+        self.run_worker(_worker, thread=True, group=_GRUPO_IO)
 
     def _copiar_url_rtsp(self, url: str) -> None:
         copied = False
@@ -1111,107 +1184,119 @@ class CamerasMixin:
         return bid[len("card-rede-") :].replace("-", ".")
 
     async def _render_cards(self) -> None:
-        self._redes = detectar_redes()
-        self._regioes = carregar_regioes()
+        if self._render_cards_lock is None:
+            self._render_cards_lock = asyncio.Lock()
+        async with self._render_cards_lock:
+            self._redes = detectar_redes()
+            self._regioes = carregar_regioes()
 
-        principais = [r for r in self._redes if r.primaria]
-        outras = [r for r in self._redes if not r.primaria]
+            principais = [r for r in self._redes if r.primaria]
+            outras = [r for r in self._redes if not r.primaria]
 
-        itens: list[dict] = []
-        if self._redes:
-            itens.append(
-                {
-                    "tipo": "externa",
-                    "grupo": "main",
-                    "icone": "🌍",
-                    "card_id": "card-externa",
-                    "rotulo": t("rtsp.card_externa"),
-                    "host": "",
-                    "geo": None,
-                }
-            )
-        for i, reg in enumerate(self._regioes):
-            icone = "🎥" if reg.tipo == TIPO_CAMERA else "🌐"
-            if reg.tipo == TIPO_CAMERA:
-                geo_host = reg.endereco
-            elif "/" in reg.endereco:
-                geo_host = hosts_da_faixa(reg.endereco)[0]
-            elif reg.endereco.count(".") == 2:
-                geo_host = f"{reg.endereco}.1"
+            itens: list[dict] = []
+            if self._redes:
+                itens.append(
+                    {
+                        "tipo": "externa",
+                        "grupo": "main",
+                        "icone": "🌍",
+                        "card_id": "card-externa",
+                        "rotulo": t("rtsp.card_externa"),
+                        "host": "",
+                        "geo": None,
+                    }
+                )
+            for i, reg in enumerate(self._regioes):
+                icone = "🎥" if reg.tipo == TIPO_CAMERA else "🌐"
+                if reg.tipo == TIPO_CAMERA:
+                    geo_host = reg.endereco
+                elif "/" in reg.endereco:
+                    try:
+                        hosts = hosts_da_faixa(reg.endereco)
+                        geo_host = hosts[0] if hosts else reg.endereco
+                    except ValueError:
+                        geo_host = reg.endereco
+                elif reg.endereco.count(".") == 2:
+                    geo_host = f"{reg.endereco}.1"
+                else:
+                    geo_host = reg.endereco
+                itens.append(
+                    {
+                        "tipo": "regiao",
+                        "grupo": "main",
+                        "icone": icone,
+                        "card_id": f"card-regiao-{i}",
+                        "rotulo": reg.descricao().removeprefix("📍 "),
+                        "host": geo_host,
+                        "geo": None,
+                    }
+                )
+            for r in principais:
+                itens.append(self._item_rede(r))
+            for r in outras:
+                item = self._item_rede(r)
+                item["grupo"] = "outras"
+                itens.append(item)
+
+            contador = 0
+            for it in itens:
+                if it["tipo"] in ("externa", "regiao"):
+                    contador += 1
+                    it["numero"] = contador
+                else:
+                    it["numero"] = None
+            self._itens_mapa = itens
+
+            def _widget(it: dict):
+                numero = it["numero"]
+                if numero is not None:
+                    cor = cor_para(numero - 1)
+                    prefixo = f"[b {cor}]{numero}[/]  "
+                else:
+                    prefixo = "[dim]•[/]  "
+                rotulo = f"{prefixo}{escape(str(it['icone']))} {escape(str(it['rotulo']))}"
+                if it["tipo"] != "regiao":
+                    return Button(rotulo, id=it["card_id"], classes="card-rede")
+                idx = int(it["card_id"].rsplit("-", 1)[1])
+                return Horizontal(
+                    Button(rotulo, id=it["card_id"], classes="card-regiao"),
+                    Button("✕", id=f"del-regiao-{idx}", classes="card-del"),
+                    classes="card-row",
+                )
+
+            cont = self.query_one("#cards-rede", Container)
+            cont_outras = self.query_one("#outras-redes", Container)
+            await cont.remove_children()
+            await cont_outras.remove_children()
+
+            principais_w, outras_w = [], []
+            for it in itens:
+                (outras_w if it["grupo"] == "outras" else principais_w).append(_widget(it))
+            if principais_w:
+                await cont.mount_all(principais_w)
+            if outras_w:
+                await cont_outras.mount_all(outras_w)
+
+            col_outras = self.query_one("#col-outras", Collapsible)
+            if outras_w:
+                col_outras.remove_class("oculto")
+                col_outras.title = t("rtsp.outras_redes_count", n=len(outras_w))
             else:
-                geo_host = reg.endereco
-            itens.append(
-                {
-                    "tipo": "regiao",
-                    "grupo": "main",
-                    "icone": icone,
-                    "card_id": f"card-regiao-{i}",
-                    "rotulo": reg.descricao().removeprefix("📍 "),
-                    "host": geo_host,
-                    "geo": None,
-                }
-            )
-        for r in principais:
-            itens.append(self._item_rede(r))
-        for r in outras:
-            item = self._item_rede(r)
-            item["grupo"] = "outras"
-            itens.append(item)
+                col_outras.add_class("oculto")
 
-        contador = 0
-        for it in itens:
-            if it["tipo"] in ("externa", "regiao"):
-                contador += 1
-                it["numero"] = contador
+            manual = self.query_one("#rede-manual", Vertical)
+            if not itens:
+                manual.remove_class("oculto")
+                self.query_one("#mapa-mundi", Static).update(render_mapa([]))
             else:
-                it["numero"] = None
-        self._itens_mapa = itens
-
-        def _widget(it: dict):
-            numero = it["numero"]
-            if numero is not None:
-                cor = cor_para(numero - 1)
-                prefixo = f"[b {cor}]{numero}[/]  "
-            else:
-                prefixo = "[dim]•[/]  "
-            rotulo = f"{prefixo}{it['icone']} {it['rotulo']}"
-            if it["tipo"] != "regiao":
-                return Button(rotulo, id=it["card_id"], classes="card-rede")
-            idx = int(it["card_id"].rsplit("-", 1)[1])
-            return Horizontal(
-                Button(rotulo, id=it["card_id"], classes="card-regiao"),
-                Button("✕", id=f"del-regiao-{idx}", classes="card-del"),
-                classes="card-row",
-            )
-
-        cont = self.query_one("#cards-rede", Container)
-        cont_outras = self.query_one("#outras-redes", Container)
-        await cont.remove_children()
-        await cont_outras.remove_children()
-
-        principais_w, outras_w = [], []
-        for it in itens:
-            (outras_w if it["grupo"] == "outras" else principais_w).append(_widget(it))
-        if principais_w:
-            await cont.mount_all(principais_w)
-        if outras_w:
-            await cont_outras.mount_all(outras_w)
-
-        col_outras = self.query_one("#col-outras", Collapsible)
-        if outras_w:
-            col_outras.remove_class("oculto")
-            col_outras.title = t("rtsp.outras_redes_count", n=len(outras_w))
-        else:
-            col_outras.add_class("oculto")
-
-        manual = self.query_one("#rede-manual", Vertical)
-        if not itens:
-            manual.remove_class("oculto")
-            self.query_one("#mapa-mundi", Static).update(render_mapa([]))
-        else:
-            manual.add_class("oculto")
-            self.query_one("#mapa-mundi", Static).update(t("rtsp.localizando"))
-            self.run_worker(self._worker_geo, thread=True, group=_GRUPO)
+                manual.add_class("oculto")
+                self.query_one("#mapa-mundi", Static).update(t("rtsp.localizando"))
+                snapshot_itens = list(itens)
+                self.run_worker(
+                    lambda: self._worker_geo(snapshot_itens),
+                    thread=True,
+                    group=_GRUPO_CARDS,
+                )
 
     def _item_rede(self, r) -> dict:
         rotulo = t(
@@ -1230,9 +1315,12 @@ class CamerasMixin:
             "geo": None,
         }
 
-    def _worker_geo(self) -> None:
+    def _worker_geo(self, itens: list[dict] | None = None) -> None:
         pinos = []
-        for it in self._itens_mapa:
+        alvos = itens if itens is not None else list(self._itens_mapa)
+        for it in alvos:
+            if _worker_cancelled():
+                return
             numero = it.get("numero")
             if numero is None:
                 continue
@@ -1242,17 +1330,22 @@ class CamerasMixin:
                 self._ip_externo = g.query
             if g is not None:
                 pinos.append(Pino(g.lat, g.lon, numero, cor_para(numero - 1)))
-        self.call_from_thread(self._aplicar_geo, pinos)
+        if _worker_cancelled():
+            return
+        self.call_from_thread(self._aplicar_geo, pinos, alvos)
 
-    def _aplicar_geo(self, pinos: list) -> None:
+    def _aplicar_geo(self, pinos: list, itens: list[dict] | None = None) -> None:
         self.query_one("#mapa-mundi", Static).update(render_mapa(pinos))
-        for it in self._itens_mapa:
+        for it in (itens if itens is not None else self._itens_mapa):
             numero = it.get("numero")
             g = it["geo"]
             if numero is None or g is None:
                 continue
             cor = cor_para(numero - 1)
-            rotulo = f"[b {cor}]{numero}[/]  {it['icone']} {it['rotulo']} · [i]{g.local_txt}[/]"
+            rotulo = (
+                f"[b {cor}]{numero}[/]  {escape(str(it['icone']))} "
+                f"{escape(str(it['rotulo']))} · [i]{escape(str(g.local_txt))}[/]"
+            )
             try:
                 self.query_one(f"#{it['card_id']}", Button).label = rotulo
             except Exception:
@@ -1267,6 +1360,8 @@ class CamerasMixin:
             return
         try:
             porta = int(porta_txt) if porta_txt else 554
+            if not (1 <= porta <= 65535):
+                raise ValueError("port out of range")
         except ValueError:
             self.notify(t("rtsp.nf_porta_invalida"), severity="warning")
             return
@@ -1279,7 +1374,7 @@ class CamerasMixin:
             try:
                 endereco = normalizar_faixa(endereco)
             except ValueError as exc:
-                self.notify(t("rtsp.nf_faixa_invalida", erro=exc), severity="warning")
+                self.notify(t("rtsp.nf_faixa_invalida", erro=escape(str(exc))), severity="warning")
                 return
         if not adicionar_regiao(self._regioes, rotulo, tipo, endereco, porta):
             self.notify(t("rtsp.nf_regiao_existe"), severity="warning")
@@ -1288,7 +1383,7 @@ class CamerasMixin:
         for cid in ("#regiao-rotulo", "#regiao-endereco", "#regiao-porta"):
             self.query_one(cid, Input).value = ""
         await self._render_cards()
-        self.notify(t("rtsp.nf_regiao_add", rotulo=rotulo))
+        self.notify(t("rtsp.nf_regiao_add", rotulo=escape(rotulo)))
 
     async def _del_regiao(self, indice: int) -> None:
         if not (0 <= indice < len(self._regioes)):
@@ -1296,8 +1391,9 @@ class CamerasMixin:
         rotulo = self._regioes[indice].rotulo
         remover_regiao(self._regioes, indice)
         salvar_regioes(self._regioes)
+        self._regiao_focada = None
         await self._render_cards()
-        self.notify(t("rtsp.nf_regiao_removida", rotulo=rotulo))
+        self.notify(t("rtsp.nf_regiao_removida", rotulo=escape(rotulo)))
 
     def _abrir_regiao(self, indice: int) -> None:
         if not (0 <= indice < len(self._regioes)):
@@ -1313,13 +1409,18 @@ class CamerasMixin:
         path = self.query_one("#rede-path", Input).value.strip()
         marca = self.query_one("#rede-marca", Input).value.strip() or None
         user = self.query_one("#rede-user", Input).value.strip() or None
-        pwd = self.query_one("#rede-pass", Input).value.strip() or None
+        pwd = self.query_one("#rede-pass", Input).value or None
         return path, marca, user, pwd
 
-    def _preparar_scan(self, total: int) -> None:
+    def _preparar_scan(self, total: int) -> threading.Event:
+        if self._scan_stop_event is not None:
+            self._scan_stop_event.set()
+        stop_event = threading.Event()
+        self._scan_stop_event = stop_event
         self.query_one("#rede-tabela", DataTable).clear()
-        self._urls_rede.clear()
-        self._falhas_rede.clear()
+        with self._cam_state_lock:
+            self._urls_rede.clear()
+            self._falhas_rede.clear()
         self._cameras_encontradas = 0
         self._val_total = 0
         self._val_feita = 0
@@ -1328,51 +1429,57 @@ class CamerasMixin:
         pb.update(total=total, progress=0)
         self.query_one("#scan-feedback", Vertical).remove_class("oculto")
         self._iniciar_radar()
+        return stop_event
 
     def _scan_faixa(self, base: str) -> None:
         try:
             total = len(hosts_da_faixa(base))
         except ValueError as exc:
-            self.notify(t("rtsp.nf_faixa_invalida", erro=exc), severity="warning")
+            self.notify(t("rtsp.nf_faixa_invalida", erro=escape(str(exc))), severity="warning")
             return
         path, marca, user, pwd = self._ler_avancado()
-        self._preparar_scan(total)
+        stop_event = self._preparar_scan(total)
+        vault_snap = list(self._vault)
         alvo = base if "/" in base else f"{base}.x"
         self.notify(t("rtsp.nf_varrendo", alvo=alvo, total=total))
-        self.run_worker(
-            lambda: self._worker_rede(base, path, marca, user, pwd),
+        self._active_scan_worker = self.run_worker(
+            lambda: self._worker_rede(base, path, marca, user, pwd, vault_snap, stop_event),
             thread=True,
             exclusive=True,
-            group=_GRUPO,
+            group=_GRUPO_SCAN,
         )
 
     def _conectar_camera(self, host: str, porta: int, caminho: str) -> None:
         path, marca, user, pwd = self._ler_avancado()
         caminho_final = caminho or path
-        self._preparar_scan(1)
+        stop_event = self._preparar_scan(1)
+        vault_snap = list(self._vault)
         self.notify(t("rtsp.nf_conectando", host=host, porta=porta))
-        self.run_worker(
-            lambda: self._worker_camera(host, porta, caminho_final, marca, user, pwd),
+        self._active_scan_worker = self.run_worker(
+            lambda: self._worker_camera(host, porta, caminho_final, marca, user, pwd, vault_snap, stop_event),
             thread=True,
             exclusive=True,
-            group=_GRUPO,
+            group=_GRUPO_SCAN,
         )
 
     def _scan_externa(self, ip: str) -> None:
         path, marca, user, pwd = self._ler_avancado()
-        self._preparar_scan(1)
+        stop_event = self._preparar_scan(1)
+        vault_snap = list(self._vault)
         self.notify(t("rtsp.nf_procurando_publico", ip=ip))
-        self.run_worker(
-            lambda: self._worker_externa(ip, path, marca, user, pwd),
+        self._active_scan_worker = self.run_worker(
+            lambda: self._worker_externa(ip, path, marca, user, pwd, vault_snap, stop_event),
             thread=True,
             exclusive=True,
-            group=_GRUPO,
+            group=_GRUPO_SCAN,
         )
 
     def _url_fallback_camera(
         self, ip: str, porta: int, caminho_padrao: str, user, pwd
     ) -> tuple[str, object | None]:
-        if not user and (lembrado := self._conhecidos.get(ip)):
+        with self._cam_state_lock:
+            lembrado = self._conhecidos.get(ip) if not user and not pwd else None
+        if lembrado is not None:
             if (urlsplit(lembrado.url).port or 554) == porta:
                 return (lembrado.url, lembrado)
         return (self._monta_url(ip, caminho_padrao, user, pwd, porta=porta), None)
@@ -1416,20 +1523,26 @@ class CamerasMixin:
         pwd,
         diag: dict,
         generico: str = "",
+        stop_event: threading.Event | None = None,
     ) -> None:
+        if _worker_cancelled(stop_event):
+            return
         url_fb, lembrado_fb = self._url_fallback_camera(
             ip, porta, caminho_padrao, user, pwd
         )
-        self._urls_rede[chave] = url_fb
-        self._falhas_rede[chave] = self._motivo_falha_scan(
-            diag, manual=bool(user), generico=generico
-        )
+        with self._cam_state_lock:
+            self._urls_rede[chave] = url_fb
+            self._falhas_rede[chave] = self._motivo_falha_scan(
+                diag, manual=bool(user or pwd), generico=generico
+            )
         cred_col = (
             (lembrado_fb.usuario or t("rtsp.sem_auth"))
             if lembrado_fb is not None
             else "—"
         )
         path_col = lembrado_fb.caminho if lembrado_fb is not None else "—"
+        if _worker_cancelled(stop_event):
+            return
         self.call_from_thread(
             self.query_one("#rede-tabela", DataTable).add_row,
             chave,
@@ -1440,6 +1553,8 @@ class CamerasMixin:
             "—",
             key=chave,
         )
+        if _worker_cancelled(stop_event):
+            return
         if diag.get("limite_atingido"):
             self.call_from_thread(
                 self.notify,
@@ -1453,15 +1568,44 @@ class CamerasMixin:
                 severity="warning",
             )
 
-    def _worker_externa(self, ip, path, marca, user, pwd) -> None:
+    def _resolver_com_snapshot(
+        self, ip: str, candidatos: list[str], vault_snap: list, monta_url, ao_tentar, diag: dict
+    ):
+        with self._cam_state_lock:
+            conhecidos_snap = dict(self._conhecidos)
+            prev_entry = conhecidos_snap.get(ip)
+        resultado = resolver_ip(
+            ip,
+            candidatos,
+            vault_snap,
+            conhecidos_snap,
+            monta_url=monta_url,
+            ao_tentar=ao_tentar,
+            diagnostico=diag,
+        )
+        updated = conhecidos_snap.get(ip)
+        if updated is not None and updated is not prev_entry:
+            with self._cam_state_lock:
+                self._conhecidos[ip] = updated
+        return resultado
+
+    def _worker_externa(
+        self, ip, path, marca, user, pwd, vault_snap=None, stop_event: threading.Event | None = None
+    ) -> None:
+        vault_snap = list(self._vault) if vault_snap is None else vault_snap
         portas = escanear_portas_camera(ip)
+        if _worker_cancelled(stop_event):
+            return
         abertas = [p for p, ok in portas.items() if ok]
         self.call_from_thread(self._atualizar_progresso, 1, 1)
         if not abertas:
-            self.call_from_thread(
-                self.notify, t("rtsp.nf_sem_porta_publico", ip=ip), severity="warning"
-            )
-            self.call_from_thread(self._finalizar_scan)
+            if not _worker_cancelled(stop_event):
+                self.call_from_thread(
+                    self.notify, t("rtsp.nf_sem_porta_publico", ip=ip), severity="warning"
+                )
+                self.call_from_thread(self._finalizar_scan)
+            return
+        if _worker_cancelled(stop_event):
             return
         self.call_from_thread(
             self.notify, t("rtsp.nf_portas_abertas_validando", ip=ip, portas=abertas)
@@ -1469,39 +1613,51 @@ class CamerasMixin:
         candidatos = [path] if path else caminhos_conhecidos(marca)
         self.call_from_thread(self._iniciar_fase_validacao, len(abertas))
         for idx, porta in enumerate(abertas, 1):
+            if _worker_cancelled(stop_event):
+                return
 
             def monta(h, c, u, p, _pt=porta):
                 return self._monta_url(h, c, u, p, porta=_pt)
 
             diag: dict = {}
-            if user:
+            if user or pwd:
                 info = descobrir_stream(
                     lambda c, _pt=porta: self._monta_url(ip, c, user, pwd, porta=_pt),
                     candidatos,
-                    ao_tentar=lambda c, _pt=porta: self.call_from_thread(
-                        self._status_tentativa_cred, f"{ip}:{_pt}", c, user
+                    ao_tentar=lambda c, _pt=porta: (
+                        None
+                        if _worker_cancelled(stop_event)
+                        else self.call_from_thread(
+                            self._status_tentativa_cred, f"{ip}:{_pt}", c, user or t("rtsp.sem_auth")
+                        )
                     ),
                     diagnostico=diag,
                 )
-                par_usado = Par(user, pwd or "") if info and info.funciona else None
+                par_usado = Par(user or "", pwd or "") if info and info.funciona else None
             else:
-                resultado = resolver_ip(
+                resultado = self._resolver_com_snapshot(
                     ip,
                     candidatos,
-                    self._vault,
-                    self._conhecidos,
-                    monta_url=monta,
-                    ao_tentar=lambda _h, c, rot, _pt=porta: self.call_from_thread(
-                        self._status_tentativa_cred, f"{ip}:{_pt}", c, rot
+                    vault_snap,
+                    monta,
+                    lambda _h, c, rot, _pt=porta: (
+                        None
+                        if _worker_cancelled(stop_event)
+                        else self.call_from_thread(
+                            self._status_tentativa_cred, f"{ip}:{_pt}", c, rot
+                        )
                     ),
-                    diagnostico=diag,
+                    diag,
                 )
                 info, par_usado = (
                     (resultado[0], resultado[1]) if resultado else (None, None)
                 )
+            if _worker_cancelled(stop_event):
+                return
             chave = f"{ip}:{porta}"
             if info and info.funciona:
-                self._urls_rede[chave] = info.url
+                with self._cam_state_lock:
+                    self._urls_rede[chave] = info.url
                 cred_label = self._rotulo_par(par_usado) if par_usado else "—"
                 self.call_from_thread(
                     self.query_one("#rede-tabela", DataTable).add_row,
@@ -1524,24 +1680,43 @@ class CamerasMixin:
                     pwd,
                     diag,
                     generico=t("rtsp.falha_sem_video"),
+                    stop_event=stop_event,
                 )
+            if _worker_cancelled(stop_event):
+                return
             self.call_from_thread(self._incrementar_cameras)
             self.call_from_thread(self._passo_validacao, idx)
+        if _worker_cancelled(stop_event):
+            return
         self.call_from_thread(self._refresh_ips_tabela)
         self.call_from_thread(self._finalizar_scan)
 
-    def _worker_rede(self, base: str, path: str, marca, user, pwd) -> None:
-        def _prog(testados, total, ip_aberto):
-            self.call_from_thread(self._atualizar_progresso, testados, total)
+    def _worker_rede(
+        self, base: str, path: str, marca, user, pwd, vault_snap=None, stop_event: threading.Event | None = None
+    ) -> None:
+        vault_snap = list(self._vault) if vault_snap is None else vault_snap
 
-        ips = escanear_rede(base, ao_progresso=_prog)
+        def _prog(testados, total, ip_aberto):
+            if not _worker_cancelled(stop_event):
+                self.call_from_thread(self._atualizar_progresso, testados, total)
+
+        scan_kwargs: dict = {"ao_progresso": _prog}
+        try:
+            if "stop_event" in inspect.signature(escanear_rede).parameters:
+                scan_kwargs["stop_event"] = stop_event
+        except (TypeError, ValueError):
+            pass
+
+        ips = escanear_rede(base, **scan_kwargs)
+        if _worker_cancelled(stop_event):
+            return
         if not ips:
             self.call_from_thread(self.notify, t("rtsp.nf_nenhuma_porta_rtsp"))
             self.call_from_thread(self._finalizar_scan)
             return
         candidatos = [path] if path else caminhos_conhecidos(marca)
         modo = (
-            t("rtsp.modo_manual") if user else t("rtsp.modo_cofre", n=len(self._vault))
+            t("rtsp.modo_manual") if (user or pwd) else t("rtsp.modo_cofre", n=len(vault_snap))
         )
         self.call_from_thread(
             self.notify,
@@ -1554,35 +1729,47 @@ class CamerasMixin:
         )
         self.call_from_thread(self._iniciar_fase_validacao, len(ips))
         for idx, ip in enumerate(ips, 1):
+            if _worker_cancelled(stop_event):
+                return
             diag: dict = {}
-            if user:
+            if user or pwd:
                 info = descobrir_stream(
                     lambda c, _ip=ip: self._monta_url(_ip, c, user, pwd),
                     candidatos,
-                    ao_tentar=lambda c, _ip=ip: self.call_from_thread(
-                        self._status_tentativa_cred, _ip, c, user
+                    ao_tentar=lambda c, _ip=ip: (
+                        None
+                        if _worker_cancelled(stop_event)
+                        else self.call_from_thread(
+                            self._status_tentativa_cred, _ip, c, user or t("rtsp.sem_auth")
+                        )
                     ),
                     diagnostico=diag,
                 )
-                par_usado = Par(user, pwd or "") if info and info.funciona else None
+                par_usado = Par(user or "", pwd or "") if info and info.funciona else None
             else:
-                resultado = resolver_ip(
+                resultado = self._resolver_com_snapshot(
                     ip,
                     candidatos,
-                    self._vault,
-                    self._conhecidos,
-                    monta_url=self._monta_url,
-                    ao_tentar=lambda _ip, c, rot: self.call_from_thread(
-                        self._status_tentativa_cred, _ip, c, rot
+                    vault_snap,
+                    self._monta_url,
+                    lambda _ip, c, rot: (
+                        None
+                        if _worker_cancelled(stop_event)
+                        else self.call_from_thread(
+                            self._status_tentativa_cred, _ip, c, rot
+                        )
                     ),
-                    diagnostico=diag,
+                    diag,
                 )
                 info, par_usado = (
                     (resultado[0], resultado[1]) if resultado else (None, None)
                 )
+            if _worker_cancelled(stop_event):
+                return
 
             if info and info.funciona:
-                self._urls_rede[ip] = info.url
+                with self._cam_state_lock:
+                    self._urls_rede[ip] = info.url
                 cred_label = self._rotulo_par(par_usado) if par_usado else "—"
                 self.call_from_thread(
                     self.query_one("#rede-tabela", DataTable).add_row,
@@ -1599,7 +1786,7 @@ class CamerasMixin:
                 # Porta 554 aberta mas sem credencial válida -> salva mesmo assim.
                 generico = (
                     t("rtsp.falha_nenhuma_cred")
-                    if not user
+                    if not (user or pwd)
                     else t("rtsp.falha_cred_informada")
                 )
                 self._registrar_falha_scan(
@@ -1611,21 +1798,35 @@ class CamerasMixin:
                     pwd,
                     diag,
                     generico=generico,
+                    stop_event=stop_event,
                 )
-                self.call_from_thread(self._incrementar_cameras)
+                if not _worker_cancelled(stop_event):
+                    self.call_from_thread(self._incrementar_cameras)
+            if _worker_cancelled(stop_event):
+                return
             self.call_from_thread(self._passo_validacao, idx)
+        if _worker_cancelled(stop_event):
+            return
         self.call_from_thread(self._refresh_ips_tabela)
         self.call_from_thread(self._finalizar_scan)
 
-    def _worker_camera(self, host, porta, caminho, marca, user, pwd) -> None:
+    def _worker_camera(
+        self, host, porta, caminho, marca, user, pwd, vault_snap=None, stop_event: threading.Event | None = None
+    ) -> None:
+        vault_snap = list(self._vault) if vault_snap is None else vault_snap
+        if _worker_cancelled(stop_event):
+            return
         self.call_from_thread(self._atualizar_progresso, 0, 1)
         if not testar_porta(host, porta, timeout=4.0):
-            self.call_from_thread(
-                self.notify,
-                t("rtsp.nf_host_sem_resposta", host=host, porta=porta),
-                severity="error",
-            )
-            self.call_from_thread(self._finalizar_scan)
+            if not _worker_cancelled(stop_event):
+                self.call_from_thread(
+                    self.notify,
+                    t("rtsp.nf_host_sem_resposta", host=host, porta=porta),
+                    severity="error",
+                )
+                self.call_from_thread(self._finalizar_scan)
+            return
+        if _worker_cancelled(stop_event):
             return
         candidatos = [caminho] if caminho else caminhos_conhecidos(marca)
 
@@ -1633,35 +1834,45 @@ class CamerasMixin:
             return self._monta_url(h, c, u, p, porta=porta)
 
         diag: dict = {}
-        if user:
+        if user or pwd:
             info = descobrir_stream(
                 lambda c: monta(host, c, user, pwd),
                 candidatos,
-                ao_tentar=lambda c: self.call_from_thread(
-                    self._status_tentativa_cred, host, c, user
+                ao_tentar=lambda c: (
+                    None
+                    if _worker_cancelled(stop_event)
+                    else self.call_from_thread(
+                        self._status_tentativa_cred, host, c, user or t("rtsp.sem_auth")
+                    )
                 ),
                 diagnostico=diag,
             )
-            par_usado = Par(user, pwd or "") if info and info.funciona else None
+            par_usado = Par(user or "", pwd or "") if info and info.funciona else None
         else:
-            resultado = resolver_ip(
+            resultado = self._resolver_com_snapshot(
                 host,
                 candidatos,
-                self._vault,
-                self._conhecidos,
-                monta_url=monta,
-                ao_tentar=lambda _h, c, rot: self.call_from_thread(
-                    self._status_tentativa_cred, _h, c, rot
+                vault_snap,
+                monta,
+                lambda _h, c, rot: (
+                    None
+                    if _worker_cancelled(stop_event)
+                    else self.call_from_thread(
+                        self._status_tentativa_cred, _h, c, rot
+                    )
                 ),
-                diagnostico=diag,
+                diag,
             )
             info, par_usado = (
                 (resultado[0], resultado[1]) if resultado else (None, None)
             )
+        if _worker_cancelled(stop_event):
+            return
 
         self.call_from_thread(self._atualizar_progresso, 1, 1)
         if info and info.funciona:
-            self._urls_rede[host] = info.url
+            with self._cam_state_lock:
+                self._urls_rede[host] = info.url
             cred_label = self._rotulo_par(par_usado) if par_usado else "—"
             self.call_from_thread(
                 self.query_one("#rede-tabela", DataTable).add_row,
@@ -1685,8 +1896,12 @@ class CamerasMixin:
                 pwd,
                 diag,
                 generico=t("rtsp.falha_sem_video"),
+                stop_event=stop_event,
             )
-            self.call_from_thread(self._incrementar_cameras)
+            if not _worker_cancelled(stop_event):
+                self.call_from_thread(self._incrementar_cameras)
+        if _worker_cancelled(stop_event):
+            return
         self.call_from_thread(self._refresh_ips_tabela)
         self.call_from_thread(self._finalizar_scan)
 
@@ -1767,7 +1982,9 @@ class CamerasMixin:
     def _refresh_ips_tabela(self) -> None:
         tabela = self.query_one("#cred-ips-tabela", DataTable)
         tabela.clear()
-        for ip, cred in self._conhecidos.items():
+        with self._cam_state_lock:
+            itens = list(self._conhecidos.items())
+        for ip, cred in itens:
             tabela.add_row(
                 ip,
                 cred.usuario or t("rtsp.sem_auth"),
@@ -1812,13 +2029,15 @@ class CamerasMixin:
     def _browse_arquivo(self, input_id: str) -> None:
         """Abre o explorador de arquivos (em thread) e preenche o campo escolhido."""
         self.run_worker(
-            lambda: self._worker_browse(input_id), thread=True, group=_GRUPO
+            lambda: self._worker_browse(input_id), thread=True, group=_GRUPO_IO
         )
 
     def _worker_browse(self, input_id: str) -> None:
         caminho, abriu = _escolher_arquivo_txt(
             t("rtsp.dlg_titulo"), t("rtsp.dlg_txt"), t("rtsp.dlg_todos")
         )
+        if _worker_cancelled():
+            return
         if not abriu:
             self.call_from_thread(
                 self.notify, t("rtsp.nf_explorador_falhou"), severity="warning"
@@ -1832,12 +2051,16 @@ class CamerasMixin:
 
     def _del_credencial(self) -> None:
         tabela = self.query_one("#cred-tabela", DataTable)
-        if not tabela.row_count:
+        if not tabela.row_count or tabela.cursor_row < 0:
             self.notify(t("rtsp.nf_nenhum_par"), severity="warning")
             return
-        chave = tabela.coordinate_to_cell_key(
-            Coordinate(tabela.cursor_row, 0)
-        ).row_key.value
+        try:
+            chave = tabela.coordinate_to_cell_key(
+                Coordinate(tabela.cursor_row, 0)
+            ).row_key.value
+        except Exception:
+            self.notify(t("rtsp.nf_nenhum_par"), severity="warning")
+            return
         remover_par(self._vault, int(chave))
         salvar_vault(self._vault)
         self._refresh_cred_tabela()
@@ -1845,24 +2068,30 @@ class CamerasMixin:
 
     def _esquecer_ip(self) -> None:
         tabela = self.query_one("#cred-ips-tabela", DataTable)
-        if not tabela.row_count:
+        if not tabela.row_count or tabela.cursor_row < 0:
             self.notify(t("rtsp.nf_nenhum_ip"), severity="warning")
             return
-        ip = tabela.coordinate_to_cell_key(
-            Coordinate(tabela.cursor_row, 0)
-        ).row_key.value
-        esquecer_ip(self._conhecidos, ip)
+        try:
+            ip = tabela.coordinate_to_cell_key(
+                Coordinate(tabela.cursor_row, 0)
+            ).row_key.value
+        except Exception:
+            self.notify(t("rtsp.nf_nenhum_ip"), severity="warning")
+            return
+        with self._cam_state_lock:
+            esquecer_ip(self._conhecidos, ip)
         self._refresh_ips_tabela()
         self.notify(t("rtsp.nf_ip_esquecido", ip=ip))
 
     def _abrir_por_chave(self, ip: str | None) -> None:
-        url = self._urls_rede.get(ip or "")
+        with self._cam_state_lock:
+            url = self._urls_rede.get(ip or "")
+            motivo = self._falhas_rede.get(ip or "")
         if not url:
             return
-        motivo = self._falhas_rede.get(ip or "")
         if motivo:
             self.notify(
-                t("rtsp.nf_camera_nao_validou", ip=ip, motivo=motivo),
+                t("rtsp.nf_camera_nao_validou", ip=ip, motivo=escape(motivo)),
                 severity="warning",
             )
         self._lancar_player(url, ip)
@@ -1874,32 +2103,44 @@ class CamerasMixin:
             self.notify(t("rtsp.nf_informe_url"), severity="warning")
             return
         user = self.query_one("#rtsp-user", Input).value.strip() or None
-        pwd = self.query_one("#rtsp-pass", Input).value.strip() or None
+        pwd = self.query_one("#rtsp-pass", Input).value or None
         self.query_one("#rtsp-saida", Static).update(t("rtsp.testando_curto"))
         self.run_worker(
             lambda: self._worker_rtsp(url, user, pwd),
             thread=True,
             exclusive=True,
-            group=_GRUPO,
+            group=_GRUPO_RTSP,
         )
 
     def _worker_rtsp(self, url: str, user, pwd) -> None:
         r = testar_rtsp(url, user, pwd)
+        if _worker_cancelled():
+            return
         url_auth = self._com_credenciais(url, user, pwd)
         info = validar_stream(url_auth) if r.acessivel else None
+        if _worker_cancelled():
+            return
         linhas = []
         if r.acessivel:
             linhas.append(t("rtsp.rtsp_responde"))
         else:
             linhas.append(t("rtsp.rtsp_nao_responde"))
-        linhas.append(t("rtsp.rtsp_status", code=r.status_code, msg=r.mensagem))
+        linhas.append(
+            t("rtsp.rtsp_status", code=r.status_code, msg=escape(_redact(r.mensagem or "")))
+        )
         if info:
             if info.funciona:
                 linhas.append(
-                    t("rtsp.rtsp_entrega_video", res=info.resolucao, codec=info.codec)
+                    t(
+                        "rtsp.rtsp_entrega_video",
+                        res=escape(str(info.resolucao)),
+                        codec=escape(str(info.codec)),
+                    )
                 )
             else:
-                linhas.append(t("rtsp.rtsp_sem_video", msg=info.mensagem))
+                linhas.append(
+                    t("rtsp.rtsp_sem_video", msg=escape(_redact(info.mensagem or "")))
+                )
         self.call_from_thread(
             self.query_one("#rtsp-saida", Static).update, "\n".join(linhas)
         )
@@ -1910,7 +2151,7 @@ class CamerasMixin:
             self.notify(t("rtsp.nf_informe_url"), severity="warning")
             return
         user = self.query_one("#rtsp-user", Input).value.strip() or None
-        pwd = self.query_one("#rtsp-pass", Input).value.strip() or None
+        pwd = self.query_one("#rtsp-pass", Input).value or None
         self._lancar_player(self._com_credenciais(url, user, pwd))
 
     # ---- Aba Portas ----
@@ -1921,11 +2162,16 @@ class CamerasMixin:
             return
         self.query_one("#portas-tabela", DataTable).clear()
         self.run_worker(
-            lambda: self._worker_portas(host), thread=True, exclusive=True, group=_GRUPO
+            lambda: self._worker_portas(host),
+            thread=True,
+            exclusive=True,
+            group=_GRUPO_PORTAS,
         )
 
     def _worker_portas(self, host: str) -> None:
         for porta, aberta in escanear_portas_camera(host).items():
+            if _worker_cancelled():
+                return
             status = t("rtsp.porta_aberta") if aberta else t("rtsp.porta_fechada")
             self.call_from_thread(
                 self.query_one("#portas-tabela", DataTable).add_row, str(porta), status

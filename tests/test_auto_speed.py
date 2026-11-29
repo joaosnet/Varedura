@@ -233,6 +233,54 @@ async def test_settings_saves_auto_speed_interval(monkeypatch, tmp_path):
         assert started == [15]
 
 
+def test_sample_quality_fallback_host_and_busy_preserves_state_and_status_fields(monkeypatch, capsys):
+    from monitor import outage_log, ping_targets
+
+    answers = {"1.1.1.1": None, "8.8.8.8": 22.0, "192.168.0.1": 2.0}
+
+    class Result:
+        def __init__(self, latency):
+            self.latency_ms = latency
+            self.status = (
+                ping_targets.PingStatus.SUCCESS
+                if latency is not None
+                else ping_targets.PingStatus.TIMEOUT
+            )
+
+    monkeypatch.setattr(
+        ping_targets, "probe_ping", lambda host, **_kwargs: Result(answers[host])
+    )
+    outcome = auto_speed.sample_quality(WIFI, HOME, probes=3)
+    assert outcome["status"] == "ok" and outcome["loss"] == 0.0 and outcome["outage"] == ""
+    (sample,) = outage_log.load_quality_samples()
+    assert sample.latency_ms == 22.0
+
+    # error == "busy" não deve sobrescrever last_run nem incrementar runs.
+    auto_speed._save_state({"last_run": 1_700_000_000.0, "runs": 4, "running_since": 0})
+    _use_tester(monkeypatch, _FakeTester(None, can_prepare=False))
+    res = auto_speed.run_scheduled(
+        force=True, network=WIFI, profile=HOME, minutes=60, now=1_800_000_000.0
+    )
+    assert res == {"status": "busy", "error": "busy"}
+    state = auto_speed._load_state()
+    assert state["last_run"] == 1_700_000_000.0
+    assert state["runs"] == 4
+
+    # --status --json inclui "background" e "cron"; windows_task_command sem aspas simples.
+    from cli import ui_shared
+
+    monkeypatch.setattr(ui_shared, "load_network_config", lambda: {"auto_speed_minutes": 30})
+    monkeypatch.setattr(auto_speed, "is_cron_enabled", lambda: False)
+    monkeypatch.setattr(auto_speed, "is_background_enabled", lambda: True)
+    assert auto_speed.main(["--status", "--json"]) == 0
+    import json as _json
+
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload["background"] is True and "cron" in payload
+    cmd = auto_speed.windows_task_command()
+    assert "'" not in cmd and '/TR "' in cmd
+
+
 def test_windows_background_uses_scheduled_task_without_console(monkeypatch):
     import importlib
 

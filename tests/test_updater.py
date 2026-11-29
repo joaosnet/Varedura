@@ -275,3 +275,50 @@ def test_cli_status_and_check_json(monkeypatch, capsys, tmp_path):
     assert updater.main(["--check", "--json", "--repo-dir", str(tmp_path)]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["status"] == "up_to_date"
+
+
+def test_updater_posix_python_askpass_single_token_redaction_and_safe_prefs(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # Single-token URL without colon is redacted too
+    redacted = updater._redact_token("fatal: https://ghp_single_tok@github.com/a/b.git")
+    assert "ghp_single_tok" not in redacted
+    assert "https://***REDACTED***@github.com/a/b.git" in redacted
+
+    # POSIX askpass uses sys.executable, never #!/bin/sh
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        askpass = Path(kwargs["env"]["GIT_ASKPASS"])
+        captured["body"] = askpass.read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(updater.os, "name", "posix")
+    monkeypatch.setattr(updater.os, "chmod", lambda *a, **k: None)
+    monkeypatch.setattr(updater.subprocess, "run", fake_run)
+    updater._run_git_authenticated(["status"], tmp_path, "tok_posix")
+    assert captured["body"].startswith(f"#!{sys.executable}")
+    assert "#!/bin/sh" not in captured["body"]
+
+    # Cron quotes binary path and passes --force
+    stored = {"text": ""}
+    monkeypatch.setattr(updater.shutil, "which", lambda n: "/data/my path/varedura-update" if n == "varedura-update" else "/bin/crontab")
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda cmd, **kw: (
+            stored.__setitem__("text", kw["input"]) if cmd[-1] == "-" else None,
+            subprocess.CompletedProcess(cmd, 0, stored["text"], ""),
+        )[1],
+    )
+    ok, _ = updater.set_cron_update_enabled(True)
+    assert ok is True
+    assert "'/data/my path/varedura-update' --force" in stored["text"]
+
+    # Corrupt prefs file is never overwritten silently
+    prefs = tmp_path / ".varedura_prefs.json"
+    prefs.write_text("{corrupt", encoding="utf-8")
+    updater._write_last_check(123.0)
+    assert prefs.read_text(encoding="utf-8") == "{corrupt"

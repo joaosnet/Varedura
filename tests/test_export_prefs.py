@@ -4,6 +4,7 @@ from monitor.stalker import (
     config,
     prompt_export_report,
     handle_key,
+    wait_for_export,
 )
 from i18n import t
 
@@ -26,7 +27,9 @@ def test_prefs_persistence(tmp_path):
     assert config.allow_full_history_export is True
 
 
-def test_prompt_export_save_always(tmp_path):
+def test_prompt_export_save_always(tmp_path, monkeypatch):
+    # A exportação em segundo plano grava em ./exports: fica em tmp_path.
+    monkeypatch.chdir(tmp_path)
     # Configurar prefs path
     prefs_file = tmp_path / "prefs2.json"
     config.prefs_file = str(prefs_file)
@@ -38,6 +41,8 @@ def test_prompt_export_save_always(tmp_path):
     # Chamar prompt com 'sa' (simula confirmar e salvar)
     res = prompt_export_report(simulated_choice="sa")
     assert t("stalker.exporting_full") in res or "exportando" in res.lower() or "exporting" in res.lower()
+    # Não deixa a thread de exportação viva para o próximo teste.
+    assert wait_for_export(timeout=30.0)
 
     # Carregar do disco para garantir persistência
     config.allow_full_history_export = False

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from monitor.network_diagnostics import (
     CommandResult,
@@ -236,26 +240,41 @@ def test_flush_dns_uses_fixed_shell_free_command_and_post_test():
     assert result.post_report is report
 
 
-def test_reconnect_always_runs_reactivation_in_finally_even_on_failure():
+def test_reconnect_uses_single_uac_helper_on_windows_and_finally_rollback_on_darwin():
     report = _report()
-    runner = FakeRunner([CommandResult(("disable",), 1), CommandResult(("enable",), 0)])
+    runner = FakeRunner([CommandResult(("reconnect",), 1)])
     action = _action(report, RepairKind.RECONNECT_INTERFACE, "windows")
     executor = RepairExecutor(platform_name="windows", runner=runner)
 
     result = executor.execute(action, report, confirmed=True)
 
     assert result.status is RepairStatus.FAILED
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
     assert runner.calls[0][0][:2] == (
         "varedura-network-helper",
-        "adapter_disable",
-    )
-    assert runner.calls[1][0][:2] == (
-        "varedura-network-helper",
-        "adapter_enable",
+        "adapter_reconnect",
     )
     assert result.rollback_attempted
-    assert result.rollback_succeeded
+    assert result.rollback_succeeded is False
+
+    # Two-step macOS path still runs reactivation in finally even on failure
+    mac_iface = NetworkInterface(
+        "en0", True, ipv4=("192.168.1.20",), service_name="Wi-Fi"
+    )
+    mac_report = _report(platform="darwin", interface=mac_iface)
+    mac_runner = FakeRunner(
+        [CommandResult(("off",), 1), CommandResult(("on",), 0)]
+    )
+    mac_action = _action(mac_report, RepairKind.RECONNECT_INTERFACE, "darwin")
+    mac_result = RepairExecutor(platform_name="darwin", runner=mac_runner).execute(
+        mac_action, mac_report, confirmed=True
+    )
+    assert mac_result.status is RepairStatus.FAILED
+    assert len(mac_runner.calls) == 2
+    assert mac_runner.calls[0][0][-1] == "off"
+    assert mac_runner.calls[1][0][-1] == "on"
+    assert mac_result.rollback_attempted
+    assert mac_result.rollback_succeeded
 
 
 def test_windows_adapter_name_is_quoted_inside_exact_match_script():
@@ -269,22 +288,30 @@ def test_windows_adapter_name_is_quoted_inside_exact_match_script():
     )
     report = _report(interface=interface)
     action = _action(report, RepairKind.RECONNECT_INTERFACE, "windows")
-    disable = action.command_preview[0]
-    assert disable == (
+    reconnect_cmd = action.command_preview[0]
+    assert reconnect_cmd == (
         "varedura-network-helper",
-        "adapter_disable",
+        "adapter_reconnect",
         interface.name,
         interface.stable_id,
     )
-    script = _windows_elevated_script(
-        "adapter_disable", interface.name, interface.stable_id
+    for op in ("adapter_disable", "adapter_reconnect"):
+        script = _windows_elevated_script(op, interface.name, interface.stable_id)
+        assert "$name='Wi-Fi''; Write-Output INJECTED; #'" in script
+        assert "-ceq $name" in script
+    reconnect_script = _windows_elevated_script(
+        "adapter_reconnect", interface.name, interface.stable_id
     )
-    assert "$name='Wi-Fi''; Write-Output INJECTED; #'" in script
-    assert "-ceq $name" in script
+    assert "Disable-NetAdapter" in reconnect_script
+    assert "Start-Sleep" in reconnect_script
+    assert "finally { $adapter[0] | Enable-NetAdapter" in reconnect_script
 
 
-def test_reconnect_attempts_rollback_when_runner_raises_on_disconnect():
-    report = _report()
+def test_reconnect_attempts_rollback_when_runner_raises_on_darwin_and_skips_on_elevation_denied():
+    mac_iface = NetworkInterface(
+        "en0", True, ipv4=("192.168.1.20",), service_name="Wi-Fi"
+    )
+    mac_report = _report(platform="darwin", interface=mac_iface)
 
     class RaisingRunner(FakeRunner):
         def run(self, args, **kwargs):
@@ -294,15 +321,27 @@ def test_reconnect_attempts_rollback_when_runner_raises_on_disconnect():
             return CommandResult(tuple(args), 0)
 
     runner = RaisingRunner()
-    action = _action(report, RepairKind.RECONNECT_INTERFACE, "windows")
-    result = RepairExecutor(platform_name="windows", runner=runner).execute(
-        action, report, confirmed=True
+    action = _action(mac_report, RepairKind.RECONNECT_INTERFACE, "darwin")
+    result = RepairExecutor(platform_name="darwin", runner=runner).execute(
+        action, mac_report, confirmed=True
     )
 
     assert result.status is RepairStatus.FAILED
     assert len(runner.calls) == 2
     assert result.rollback_attempted
     assert result.rollback_succeeded
+
+    # Elevation denied on initial step must NOT prompt a second time for rollback
+    denied_runner = FakeRunner(
+        [CommandResult(("off",), None, stderr="elevation-denied")]
+    )
+    denied_result = RepairExecutor(
+        platform_name="darwin", runner=denied_runner
+    ).execute(action, mac_report, confirmed=True)
+    assert denied_result.status is RepairStatus.ELEVATION_REQUIRED
+    assert len(denied_runner.calls) == 1
+    assert denied_result.rollback_attempted is False
+    assert denied_result.rollback_succeeded is None
 
 
 def test_linux_reconnect_uses_exact_uuid_and_checkpoint_restore():
@@ -682,3 +721,205 @@ def test_android_blocks_system_command_repairs():
     assert with_commands and all(action.blocked_reason for action in with_commands)
     refresh = next(a for a in actions if a.kind is RepairKind.REFRESH_STATUS)
     assert refresh.eligible
+
+
+def test_normalize_platform_detects_android_when_none(monkeypatch):
+    import monitor.network_repairs as repairs
+
+    monkeypatch.setattr("varedura.termux_env.is_android", lambda: True)
+    assert repairs._normalize_platform(None) == "android"
+
+
+def test_windows_renew_script_uses_unicode_getinterfaceinfo_and_conditional_dhcpv6():
+    from monitor.network_repairs import _windows_elevated_script
+
+    stable_id = "11111111-2222-3333-4444-555555555555"
+    script = _windows_elevated_script("renew_dhcp", "Ethernet", stable_id)
+    assert "CharSet=CharSet.Unicode" in script
+    assert "GetInterfaceInfo" in script
+    assert "RenewByIndex" in script
+    assert "Get-NetIPInterface" in script
+    assert "-AddressFamily IPv6" in script
+
+
+def test_repair_mutation_lock_is_always_released_and_postcheck_error_clears_ca(
+    monkeypatch, tmp_path
+):
+    import monitor.network_repairs as repairs
+
+    report = _report(state=NetworkState.TLS_POLICY_BLOCKED)
+    candidate = tmp_path / "ca.pem"
+    candidate.write_text("validated by test double", encoding="utf-8")
+    stored = str(tmp_path / "stored.pem")
+    monkeypatch.setattr(repairs, "_validate_app_ca", lambda *a, **k: stored)
+    action = _action(
+        report,
+        RepairKind.CONFIGURE_APP_CA,
+        "windows",
+        app_ca_file=str(candidate),
+    )
+
+    def boom():
+        raise RuntimeError("post-check crashed")
+
+    executor = RepairExecutor(
+        platform_name="windows",
+        runner=FakeRunner(),
+        post_test=boom,
+    )
+    result = executor.execute(action, report, confirmed=True)
+    assert result.status is RepairStatus.POSTCHECK_FAILED
+    assert result.app_ca_file is None
+    assert not repairs._REPAIR_MUTATION_LOCK.locked()
+
+
+def test_subprocess_repair_runner_drains_large_pipes_and_handles_wait_failed(
+    monkeypatch,
+):
+    import monitor.network_repairs as repairs
+
+    runner = SubprocessRepairRunner(platform_name="linux")
+    res = runner.run(
+        (
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('A'*20000); sys.stderr.write('B'*20000)",
+        ),
+        timeout=3.0,
+    )
+    assert res.returncode == 0
+    assert not res.timed_out
+    assert res.stdout.startswith("AAAA")
+
+    # Simulate Windows WAIT_FAILED (0xFFFFFFFF) without hanging or calling TerminateProcess
+    if hasattr(ctypes, "WinDLL"):
+        terminated = {"called": False}
+
+        class FakeKernel32:
+            class WaitForSingleObject:
+                argtypes = []
+                restype = None
+
+                def __new__(cls, handle, ms):
+                    return 0xFFFFFFFF
+
+            class TerminateProcess:
+                argtypes = []
+                restype = None
+
+                def __new__(cls, handle, code):
+                    terminated["called"] = True
+                    return 1
+
+            class GetExitCodeProcess:
+                argtypes = []
+                restype = None
+
+                def __new__(cls, handle, ptr):
+                    return 0
+
+            class CloseHandle:
+                argtypes = []
+                restype = None
+
+                def __new__(cls, handle):
+                    return 1
+
+        class FakeShell32:
+            class ShellExecuteExW:
+                argtypes = []
+                restype = None
+
+                def __new__(cls, info_ptr):
+                    info_ptr._obj.hProcess = 1234
+                    return 1
+
+        monkeypatch.setattr(repairs, "_windows_system_powershell", lambda: "powershell.exe")
+        monkeypatch.setattr(
+            ctypes,
+            "WinDLL",
+            lambda name, **_kw: FakeShell32() if name == "shell32" else FakeKernel32(),
+        )
+        win_runner = SubprocessRepairRunner(
+            platform_name="windows", is_windows_admin=lambda: False
+        )
+        wres = win_runner.run(
+            ("varedura-network-helper", "flush_dns"),
+            timeout=1.0,
+            elevated=True,
+        )
+        assert wres.returncode is None
+        assert "wait-failed" in wres.stderr
+        assert terminated["called"] is False
+
+
+def test_validate_app_ca_rejects_utf16be_bmpstring_fortinet_and_writes_atomically(
+    monkeypatch, tmp_path
+):
+    import monitor.network_repairs as repairs
+
+    def tlv(tag: int, value: bytes) -> bytes:
+        assert len(value) < 128
+        return bytes((tag, len(value))) + value
+
+    constraints = tlv(0x30, tlv(0x01, b"\xff"))
+    extension = tlv(0x30, tlv(0x06, b"\x55\x1d\x13") + tlv(0x04, constraints))
+    bmp_cn = tlv(0x1E, "Fortinet_CA_Untrusted".encode("utf-16-be"))
+    der = tlv(0x30, bmp_cn + extension)
+
+    bad_cert = tmp_path / "innocent.pem"
+    bad_cert.write_text(repairs.ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
+    monkeypatch.setattr(
+        repairs.ssl, "create_default_context", lambda **_kwargs: object()
+    )
+
+    with pytest.raises(ValueError, match="Fortinet_CA_Untrusted"):
+        repairs._validate_app_ca(str(bad_cert), store_directory=tmp_path / "store")
+
+    # Atomic store leaves no lingering temp files
+    store_dir = tmp_path / "atomic-store"
+    good_pem = repairs.ssl.DER_cert_to_PEM_cert(_fake_der_certificate(ca=True))
+    good_cert = tmp_path / "good.pem"
+    good_cert.write_text(good_pem, encoding="ascii")
+    stored = Path(repairs._validate_app_ca(str(good_cert), store_directory=store_dir))
+    assert stored.is_file()
+    assert [p.name for p in store_dir.iterdir()] == [stored.name]
+
+
+def test_linux_renew_dhcp_aligns_preview_and_eligibility_with_nmcli_and_networkd(
+    monkeypatch,
+):
+    import monitor.network_repairs as repairs
+
+    connection_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    nm_iface = NetworkInterface(
+        "eth0",
+        True,
+        ipv4=("192.168.1.20",),
+        dhcp_enabled=True,
+        connection_uuid=connection_uuid,
+    )
+    nm_report = _report(platform="linux", interface=nm_iface)
+    nm_renew = _action(nm_report, RepairKind.RENEW_DHCP, "linux")
+    assert nm_renew.eligible
+    assert nm_renew.command_preview[0][:3] == ("nmcli", "device", "checkpoint")
+
+    # No connection_uuid and not networkd -> ineligible
+    no_nm_iface = NetworkInterface(
+        "eth0",
+        True,
+        ipv4=("192.168.1.20",),
+        dhcp_enabled=True,
+        connection_uuid=None,
+    )
+    monkeypatch.setattr(repairs, "_is_linux_networkd_managed", lambda _name: False)
+    no_nm_report = _report(platform="linux", interface=no_nm_iface)
+    no_nm_renew = _action(no_nm_report, RepairKind.RENEW_DHCP, "linux")
+    assert not no_nm_renew.eligible
+    assert "UUID" in (no_nm_renew.blocked_reason or "")
+
+    # Managed by systemd-networkd -> eligible and previews networkctl renew
+    monkeypatch.setattr(repairs, "_is_linux_networkd_managed", lambda _name: True)
+    netd_renew = _action(no_nm_report, RepairKind.RENEW_DHCP, "linux")
+    assert netd_renew.eligible
+    assert netd_renew.command_preview == (("networkctl", "renew", "eth0"),)

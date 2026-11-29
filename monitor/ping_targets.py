@@ -484,11 +484,13 @@ class TargetSelection:
             for item in custom_items:
                 if not isinstance(item, Mapping):
                     continue
+                raw_host = item.get("host")
+                if not isinstance(raw_host, str):
+                    continue
+                raw_label = item.get("label")
+                label = raw_label.strip() or None if isinstance(raw_label, str) else None
                 try:
-                    custom = create_custom_target(
-                        str(item.get("host", "")),
-                        str(item.get("label", "")).strip() or None,
-                    )
+                    custom = create_custom_target(raw_host, label)
                 except ValueError:
                     continue
                 resolved[custom.id] = custom
@@ -567,7 +569,9 @@ _PING_TIME = re.compile(
     r"(?:time|tempo)\s*[=<]\s*(?P<value>\d+(?:[.,]\d+)?)\s*ms",
     re.IGNORECASE,
 )
-_GENERIC_PING_TIME = re.compile(r"(?P<value>\d+(?:[.,]\d+)?)\s*ms", re.IGNORECASE)
+_GENERIC_PING_TIME = re.compile(
+    r"[=<]\s*(?P<value>\d+(?:[.,]\d+)?)\s*ms", re.IGNORECASE
+)
 
 
 def parse_ping_latency(output: str | bytes) -> float | None:
@@ -609,9 +613,10 @@ def build_ping_command(
             validated.host,
         ]
     if system_name == "darwin":
-        executable = "ping6" if validated.kind is HostKind.IPV6 else "ping"
+        if validated.kind is HostKind.IPV6:
+            return ["ping6", "-c", "1", validated.host]
         return [
-            executable,
+            "ping",
             "-c",
             "1",
             "-W",
@@ -698,6 +703,23 @@ def _failure_status(output: str, returncode: int | None) -> PingStatus:
     return PingStatus.TIMEOUT if returncode else PingStatus.ERROR
 
 
+def _drain_pipe_text(stream: Any, sink: list[str], *, limit: int = 32_768) -> None:
+    if stream is None:
+        return
+    collected = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            if collected < limit:
+                piece = chunk[: limit - collected]
+                sink.append(piece)
+                collected += len(piece)
+    except (OSError, ValueError):
+        pass
+
+
 def probe_ping(
     target: PingTarget | str,
     *,
@@ -714,7 +736,7 @@ def probe_ping(
         host = validate_host(raw_host).host
         command = build_ping_command(
             host,
-            timeout_seconds=min(1.0, max(0.05, timeout_seconds)),
+            timeout_seconds=max(0.05, timeout_seconds),
         )
     except ValueError as exc:
         return PingProbeResult(
@@ -772,6 +794,22 @@ def probe_ping(
             detail=str(exc),
         )
 
+    stdout_pipe = getattr(process, "stdout", None)
+    stderr_pipe = getattr(process, "stderr", None)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    readers: list[threading.Thread] = []
+    for pipe, sink in ((stdout_pipe, stdout_chunks), (stderr_pipe, stderr_chunks)):
+        if pipe is not None:
+            reader = threading.Thread(
+                target=_drain_pipe_text,
+                args=(pipe, sink),
+                daemon=True,
+                name="ping-pipe-drain",
+            )
+            reader.start()
+            readers.append(reader)
+
     deadline = started + max(0.05, timeout_seconds)
     status: PingStatus | None = None
     while process.poll() is None:
@@ -788,16 +826,27 @@ def probe_ping(
         else:
             time.sleep(0.02)
 
-    try:
-        stdout, stderr = process.communicate(timeout=0.2)
-    except subprocess.TimeoutExpired:
-        _terminate_process(process)
+    if readers:
+        if process.poll() is None and hasattr(process, "wait"):
+            try:
+                process.wait(timeout=0.2)
+            except (OSError, subprocess.TimeoutExpired):
+                _terminate_process(process)
+        for reader in readers:
+            reader.join(timeout=0.2)
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
+    else:
         try:
             stdout, stderr = process.communicate(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            _terminate_process(process)
+            try:
+                stdout, stderr = process.communicate(timeout=0.2)
+            except Exception:
+                stdout, stderr = "", ""
         except Exception:
             stdout, stderr = "", ""
-    except Exception:
-        stdout, stderr = "", ""
     output = "\n".join(part for part in (stdout, stderr) if part)
     latency = parse_ping_latency(output)
     returncode = process.returncode
