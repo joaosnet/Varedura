@@ -46,7 +46,6 @@ def isolated_state(monkeypatch, tmp_path):
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     yield

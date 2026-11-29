@@ -54,7 +54,7 @@ def _selection(count=1):
             target_by_id("google_ipv4"),
             target_by_id("quad9_ipv4"),
             target_by_id("web_github"),
-            target_by_id("lol_br1_api"),
+            target_by_id("web_google"),
         )[:count]
         if target is not None
     )
@@ -83,16 +83,6 @@ def _gateway():
     )
 
 
-def _league():
-    return PingTarget(
-        "league_match_session",
-        "League",
-        "104.160.131.3",
-        TargetCategory.LEAGUE_MATCH,
-        ephemeral=True,
-    )
-
-
 def test_scheduler_limits_concurrency_and_staggers_secondaries():
     clock = _Clock()
     executor = _ManualExecutor()
@@ -101,20 +91,24 @@ def test_scheduler_limits_concurrency_and_staggers_secondaries():
         return _result(target, generation)
 
     scheduler = PingScheduler(probe=probe, executor=executor, clock=clock)
-    scheduler.configure(
-        _selection(5), gateway_target=_gateway(), league_target=_league()
-    )
-    assert len(scheduler.snapshot()) == 7  # gateway + five saved + League
+    scheduler.configure(_selection(5), gateway_target=_gateway())
+    assert len(scheduler.snapshot()) == 6  # gateway + five saved
 
+    # Cold start: gateway and primary probe at once; secondaries are staggered.
     scheduler.poll(now=0.0)
+    roles = {snapshot.role for snapshot in scheduler.snapshot() if snapshot.in_flight}
+    assert roles == {TargetRole.GATEWAY, TargetRole.PRIMARY}
+
+    # Every secondary is due by now, but only one free slot remains.
+    scheduler.poll(now=3.0)
     assert scheduler.in_flight_count == 3
     roles = {snapshot.role for snapshot in scheduler.snapshot() if snapshot.in_flight}
-    assert roles == {TargetRole.GATEWAY, TargetRole.PRIMARY, TargetRole.LEAGUE}
+    assert roles == {TargetRole.GATEWAY, TargetRole.PRIMARY, TargetRole.SECONDARY}
 
     executor.complete_all()
-    accepted = scheduler.poll(now=0.0)
+    accepted = scheduler.poll(now=3.0)
     assert len(accepted) == 3
-    assert scheduler.in_flight_count == 0
+    assert scheduler.in_flight_count == 3
     assert all(
         state.next_due > 0
         for state in scheduler.snapshot()

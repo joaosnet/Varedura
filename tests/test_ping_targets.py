@@ -15,7 +15,7 @@ def test_catalog_has_stable_ids_and_unique_entries():
         "cloudflare_ipv4",
         "google_ipv4",
         "quad9_ipv4",
-        "lol_br1_api",
+        "fortnite_br",
     ):
         assert targets.target_by_id(expected) is not None
     assert targets.target_by_id("missing") is None
@@ -81,12 +81,10 @@ def test_selection_round_trip_and_legacy_migration():
         targets=(targets.target_by_id("cloudflare_ipv4"), custom),
         primary_target_id=custom.id,
         onboarding_completed=True,
-        league_auto_detect=False,
     )
     restored = targets.TargetSelection.from_config(selection.to_config())
     assert restored.selected_target_ids == selection.selected_target_ids
     assert restored.primary_target_id == custom.id
-    assert not restored.league_auto_detect
 
     legacy = targets.TargetSelection.from_config({"external_host": "my.router.example"})
     assert len(legacy.targets) == 1
@@ -107,10 +105,10 @@ def test_selection_enforces_five_persistent_and_primary():
     with pytest.raises(ValueError, match="primary"):
         targets.TargetSelection((targets.TARGET_CATALOG[0],), "missing")
     live = targets.PingTarget(
-        "league_match_test",
-        "League",
-        "1.1.1.1",
-        targets.TargetCategory.LEAGUE_MATCH,
+        "gateway",
+        "Gateway",
+        "192.168.1.1",
+        targets.TargetCategory.GATEWAY,
         ephemeral=True,
     )
     with pytest.raises(ValueError, match="ephemeral"):

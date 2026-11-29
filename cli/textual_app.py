@@ -319,8 +319,8 @@ class VareduraTextualApp(
         padding: 0 1;
     }
 
-    /* Controles sem função no Android/Termux (League of Legends é só desktop;
-       o MCP configura o VS Code): ficam no DOM, mas ocultos. */
+    /* Controles sem função no Android/Termux (o MCP configura o VS Code):
+       ficam no DOM, mas ocultos. */
     Screen.is-android .desktop-only {
         display: none;
     }
@@ -676,19 +676,10 @@ class VareduraTextualApp(
         self._target_stats: dict[str, object] = {}
         self._target_latest: dict[str, object] = {}
         self._network_config = load_network_config()
-        if termux_env.is_android() and not self._network_config.get(
-            "target_onboarding_completed", False
-        ):
-            self._network_config["league_auto_detect"] = False
         self._network_history = None
         self._ping_scheduler = None
         self._target_map: dict[str, object] = {}
         self._primary_target_id: str | None = None
-        self._league_detector = None
-        self._league_detector_generation = 0
-        self._league_target = None
-        self._league_endpoint = None
-        self._league_detection_state = "waiting"
         self._diagnosis_report = None
         self._repair_actions: dict[str, object] = {}
         self._pending_app_ca_file = ""
@@ -713,6 +704,9 @@ class VareduraTextualApp(
         self._dashboard_timer = None
         self._health_streak_s: float = 0.0
         self._score_hist: deque[float] = deque(maxlen=100)
+        self._pending_ping_render: tuple[dict, dict] | None = None
+        self._ping_render_scheduled = False
+        self._speed_table_key: tuple | None = None
         self._last_screenshot_path: Path | None = None
         self._last_export_path: Path | None = None
         self._export_poll_timer = None
@@ -1054,20 +1048,6 @@ class VareduraTextualApp(
                     self._target_selection_summary(net), id="net-target-summary"
                 )
                 yield Button(t("network.targets_button"), id="settings-network-targets")
-            with Horizontal(classes="form-row desktop-only"):
-                yield Label(t("network.league_auto"))
-                yield Switch(
-                    value=False
-                    if termux_env.is_android()
-                    else bool(net.get("league_auto_detect", True)),
-                    id="league-auto-switch",
-                )
-            with Horizontal(classes="form-row desktop-only"):
-                yield Label(t("network.export_full_ip"))
-                yield Switch(
-                    value=bool(net.get("include_full_ip_exports", False)),
-                    id="export-full-ip-switch",
-                )
             with Horizontal(classes="form-row"):
                 yield Label(t("network.app_ca_file"))
                 yield Input(
@@ -1429,7 +1409,6 @@ class VareduraTextualApp(
 
     def _sd_stop_monitors(self) -> None:
         self._network_run_generation += 1
-        self._league_detector_generation += 1
         self._network_stop.set()
         self._dash_stop.set()
         self._diagnostic_cancel.set()
@@ -1447,9 +1426,6 @@ class VareduraTextualApp(
         if self._ping_scheduler is not None:
             self._ping_scheduler.stop(wait=False)
             self._ping_scheduler = None
-        if self._league_detector is not None:
-            self._league_detector.stop(wait=False)
-            self._league_detector = None
 
     def _sd_stop_speed(self) -> None:
         from monitor.speed_tester import stop_continuous_testing
@@ -1642,7 +1618,6 @@ class VareduraTextualApp(
         # durante o teardown da aplicação.
         self._network_stop.set()
         self._network_run_generation += 1
-        self._league_detector_generation += 1
         self._dash_stop.set()
         self._diagnostic_cancel.set()
         self._termux_keys_stop()
@@ -1659,9 +1634,6 @@ class VareduraTextualApp(
         if self._ping_scheduler is not None:
             self._ping_scheduler.stop(wait=False)
             self._ping_scheduler = None
-        if self._league_detector is not None:
-            self._league_detector.stop(wait=False)
-            self._league_detector = None
         if self._speed_test_active:
             try:
                 from monitor.speed_tester import stop_continuous_testing
@@ -1835,7 +1807,6 @@ class VareduraTextualApp(
                     default_selection = TargetSelection(
                         targets=defaults,
                         primary_target_id=defaults[0].id,
-                        league_auto_detect=not termux_env.is_android(),
                         onboarding_completed=True,
                     )
                     updated = dict(self._network_config)
@@ -1872,7 +1843,6 @@ class VareduraTextualApp(
         self._refresh_target_selection_labels()
         self._render_target_cards()
         self._reconfigure_ping_scheduler()
-        self._sync_league_detector()
         if self._active_tab == "network" and not self.network_running:
             self._start_network()
         self.notify(t("network.targets_saved"))
@@ -1881,9 +1851,6 @@ class VareduraTextualApp(
         summary = self._target_selection_summary(self._network_config)
         try:
             self.query_one("#net-target-summary", Label).update(summary)
-            self.query_one("#league-auto-switch", Switch).value = bool(
-                self._network_config.get("league_auto_detect", True)
-            )
         except Exception:
             pass
 
@@ -2114,12 +2081,6 @@ class VareduraTextualApp(
             return False
         if not self._plans_collect_into(cfg):
             return False
-        cfg["league_auto_detect"] = bool(
-            self.query_one("#league-auto-switch", Switch).value
-        )
-        cfg["include_full_ip_exports"] = bool(
-            self.query_one("#export-full-ip-switch", Switch).value
-        )
         candidate_ca = self.query_one("#app-ca-file", Input).value.strip()
         active_ca = str(self._network_config.get("app_ca_file", "") or "")
         if not candidate_ca:
@@ -2137,7 +2098,6 @@ class VareduraTextualApp(
         self._network_config = cfg
         self._apply_network_config(cfg)
         self._plans_after_save()
-        self._sync_league_detector()
         return True
 
     def _toggle_mcp(self) -> None:
@@ -2294,10 +2254,6 @@ class VareduraTextualApp(
 
     @staticmethod
     def _live_target_label(target) -> str:
-        if target.category.value == "league_match":
-            return f"{target.label} — {target.host}"
-        if target.id == "lol_br1_api":
-            return f"{target.label} — {t('network.lol_br1_short_warning')}"
         return target.label
 
     def _render_target_cards(self) -> None:
@@ -2323,8 +2279,6 @@ class VareduraTextualApp(
                 ]
             except Exception:
                 desired = []
-            if self._league_target is not None:
-                desired.append((self._league_target, "league"))
 
         # Preserve scheduler order while protecting against duplicate IDs.
         unique: list[tuple[object, str]] = []
@@ -2352,14 +2306,9 @@ class VareduraTextualApp(
             result = self._target_latest.get(target.id)
             latency = getattr(result, "latency_ms", None)
             status = getattr(getattr(result, "status", None), "value", "waiting")
-            role_icon = {
-                "league": "🎮 ",
-                "secondary": "◈ ",
-            }.get(role, "")
+            role_icon = "◈ " if role == "secondary" else ""
             jitter = self._target_jitter(valid)
             method = str(getattr(result, "method", "icmp")).upper()
-            if role == "league" and self._league_endpoint is not None:
-                method = "ICMP+UDP"
             minimum = "—" if not valid else f"{min(valid):.0f}"
             average = "—" if not valid else f"{sum(valid) / len(valid):.0f}"
             maximum = "—" if not valid else f"{max(valid):.0f}"
@@ -2517,25 +2466,10 @@ class VareduraTextualApp(
                 self._accept_ping_result, result, run_generation
             )
         )
-        if selection.league_auto_detect and not termux_env.is_android():
-            from monitor.league_detector import LeagueMatchDetector
-
-            self._league_detector_generation += 1
-            detector_generation = self._league_detector_generation
-            self._league_detector = LeagueMatchDetector()
-            self._league_detector.start(
-                lambda result: self.call_from_thread(
-                    self._accept_league_detection,
-                    result,
-                    run_generation,
-                    detector_generation,
-                )
-            )
         self._run_network_worker(stop_event, run_generation, self._net_pool)
 
     def _stop_network(self) -> None:
         self._network_run_generation += 1
-        self._league_detector_generation += 1
         self._network_stop.set()
         try:
             self._contract_flush_quality()
@@ -2544,9 +2478,6 @@ class VareduraTextualApp(
         scheduler, self._ping_scheduler = self._ping_scheduler, None
         if scheduler is not None:
             scheduler.stop(wait=False)
-        detector, self._league_detector = self._league_detector, None
-        if detector is not None:
-            detector.stop(wait=False)
         self._set_network_running(False)
 
     def _reconfigure_ping_scheduler(self) -> None:
@@ -2575,46 +2506,11 @@ class VareduraTextualApp(
         self._target_map = {target.id: target for target in selection.targets}
         if gateway is not None:
             self._target_map[gateway.id] = gateway
-        if self._league_target is not None:
-            self._target_map[self._league_target.id] = self._league_target
         for target_id in self._target_map:
             self._target_stats.setdefault(target_id, PingStats())
         self._primary_target_id = selection.primary_target_id
-        self._ping_scheduler.configure(
-            selection,
-            gateway_target=gateway,
-            league_target=self._league_target,
-        )
+        self._ping_scheduler.configure(selection, gateway_target=gateway)
         self._render_target_cards()
-
-    def _sync_league_detector(self) -> None:
-        if not self.network_running:
-            return
-        enabled = (not termux_env.is_android()) and bool(
-            self._network_config.get("league_auto_detect", True)
-        )
-        if enabled and self._league_detector is None:
-            from monitor.league_detector import LeagueMatchDetector
-
-            run_generation = self._network_run_generation
-            self._league_detector_generation += 1
-            detector_generation = self._league_detector_generation
-            self._league_detector = LeagueMatchDetector()
-            self._league_detector.start(
-                lambda result: self.call_from_thread(
-                    self._accept_league_detection,
-                    result,
-                    run_generation,
-                    detector_generation,
-                )
-            )
-        elif not enabled and self._league_detector is not None:
-            self._league_detector_generation += 1
-            self._league_detector.stop(wait=False)
-            self._league_detector = None
-            self._league_endpoint = None
-            self._league_target = None
-            self._reconfigure_ping_scheduler()
 
     def _set_network_running(self, running: bool) -> None:
         self.network_running = running
@@ -2732,18 +2628,8 @@ class VareduraTextualApp(
         if stats is not None:
             stats.add(value)
 
-        endpoint = (
-            self._league_endpoint
-            if result.target_id.startswith("league_match_")
-            else None
-        )
         if self._network_history is not None:
-            self._network_history.add_result(
-                result,
-                target,
-                remote_port=getattr(endpoint, "port", None),
-                session_id=getattr(endpoint, "session_id", None),
-            )
+            self._network_history.add_result(result, target)
 
         try:
             import monitor.stalker as stalker_mod
@@ -2824,6 +2710,19 @@ class VareduraTextualApp(
             self._score_hist.append(float(health.get("score", 0)))
         if self._active_tab != "network":
             return
+        # Com vários destinos, os resultados chegam em rajada: guarda só o
+        # estado mais recente e redesenha uma vez por quadro, não por ping.
+        self._pending_ping_render = (health, speed_snapshot)
+        if not self._ping_render_scheduled:
+            self._ping_render_scheduled = True
+            self.call_after_refresh(self._flush_ping_render)
+
+    def _flush_ping_render(self) -> None:
+        self._ping_render_scheduled = False
+        pending, self._pending_ping_render = self._pending_ping_render, None
+        if pending is None or self._active_tab != "network":
+            return
+        health, speed_snapshot = pending
         self._render_health_card(health)
         gateway_result = self._target_latest.get("gateway")
         self._render_ping_card(
@@ -2839,8 +2738,8 @@ class VareduraTextualApp(
     def _render_target_detail_card(self) -> None:
         if "network" not in self._hydrated_tabs:
             return
-        # This card is permanently the selected primary. Secondary and League
-        # targets have independent cards and must never replace it.
+        # This card is permanently the selected primary. Secondary targets
+        # have independent cards and must never replace it.
         target_id = self._primary_target_id
         target = self._target_map.get(target_id or "")
         stats = self._target_stats.get(target_id or "")
@@ -2854,60 +2753,6 @@ class VareduraTextualApp(
             stats,
             int(self._network_config.get("lag_threshold_ms", 100)),
         )
-
-    def _accept_league_detection(
-        self,
-        result,
-        run_generation: int | None = None,
-        detector_generation: int | None = None,
-    ) -> None:
-        if (
-            run_generation is not None
-            and run_generation != self._network_run_generation
-        ):
-            return
-        if detector_generation is not None and (
-            detector_generation != self._league_detector_generation
-            or not bool(self._network_config.get("league_auto_detect", True))
-        ):
-            return
-        from monitor.league_detector import LeagueDetectorState
-
-        self._league_detection_state = result.state.value
-        endpoint = result.endpoint
-        if result.state is LeagueDetectorState.ENDED or (
-            endpoint is None
-            and result.state
-            in {
-                LeagueDetectorState.ACTIVE_PENDING,
-                LeagueDetectorState.AMBIGUOUS,
-                LeagueDetectorState.PERMISSION_DENIED,
-            }
-        ):
-            had_target = self._league_target is not None
-            self._league_endpoint = None
-            self._league_target = None
-            if had_target:
-                self._reconfigure_ping_scheduler()
-        elif endpoint is not None:
-            target = endpoint.to_ping_target()
-            if self._league_target != target:
-                self._league_endpoint = endpoint
-                self._league_target = target
-                self._reconfigure_ping_scheduler()
-        if "network" in self._hydrated_tabs:
-            detail = result.detail or result.state.value
-            prefix = (
-                "[yellow]"
-                if result.state
-                in {
-                    LeagueDetectorState.PERMISSION_DENIED,
-                    LeagueDetectorState.AMBIGUOUS,
-                }
-                else "[dim]"
-            )
-            self._network_log(f"{prefix}League: {detail}[/]")
-            self._render_target_cards()
 
     def _render_auxiliary_network(self, procs, scan_state, speed_snapshot) -> None:
         if scan_state is not None:
@@ -2923,6 +2768,8 @@ class VareduraTextualApp(
     def _apply_status_class(widgets, cls: str) -> None:
         """Swap the ping-status colour class on a set of widgets."""
         for widget in widgets:
+            if widget.has_class(cls):
+                continue
             widget.remove_class("ping-ok", "ping-warn", "ping-bad", "ping-timeout")
             widget.add_class(cls)
 
@@ -3007,10 +2854,28 @@ class VareduraTextualApp(
     def _render_speed_table(self, snapshot: dict) -> None:
         """Histórico de medições do plano ativo (manuais, automáticas e do cron)."""
         table = self.query_one("#network-speed-table", DataTable)
-        table.clear()
-
         # Referência: `percentual_minimo`% da velocidade do plano (0 = sem referência).
         min_down, min_up = anatel_minimums()
+        samples = self._speed_history_samples()
+        # Esta rotina roda a cada ping; refazer 40 linhas sem nada novo era o
+        # maior custo da aba Rede com o monitor ligado.
+        key = (
+            self._speed_history_key,
+            len(samples),
+            bool(snapshot.get("is_testing")),
+            snapshot.get("current_provider"),
+            snapshot.get("progress_phase"),
+            round(float(snapshot.get("progress_mbps") or 0.0)),
+            snapshot.get("last_error"),
+            min_down,
+            min_up,
+            self._active_profile.id if self._active_profile else "",
+            get_language(),
+        )
+        if key == self._speed_table_key and table.row_count:
+            return
+        self._speed_table_key = key
+        table.clear()
 
         if snapshot.get("is_testing"):
             current = str(snapshot.get("current_provider", "") or "...")[:14]
@@ -3035,7 +2900,6 @@ class VareduraTextualApp(
                     now_label, current, t("stalker.speed_connecting"), "...", "...", ""
                 )
 
-        samples = self._speed_history_samples()
         for sample in samples[:40]:
             # Medição que não vale para o contrato (ex.: Wi-Fi) fica sem veredito.
             counted = self._speed_sample_counts(sample)
@@ -3163,7 +3027,6 @@ class VareduraTextualApp(
         from monitor import data_usage, outage_log, tickets
 
         self._contract_flush_quality()
-        full_ips = bool(self._network_config.get("include_full_ip_exports", False))
         has_ping = self._network_history is not None and bool(
             self._network_history.snapshot()
         )
@@ -3185,9 +3048,7 @@ class VareduraTextualApp(
             self._active_network.kind.value if self._active_network is not None else ""
         )
         stalker_mod.set_report_context(
-            target_rows=self._network_history.summary_rows(include_full_ips=full_ips)
-            if has_ping
-            else [],
+            target_rows=self._network_history.summary_rows() if has_ping else [],
             usage_bytes=self._mobile_usage_bytes,
             has_data=has_ping or has_persisted,
             link_mbps=self._wired_link_mbps(),
@@ -3215,10 +3076,7 @@ class VareduraTextualApp(
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             base_dir = Path(output_dir) if output_dir is not None else Path("exports")
             csv_path = self._network_history.export_csv(
-                base_dir / f"ping_targets_{stamp}.csv",
-                include_full_ips=bool(
-                    self._network_config.get("include_full_ip_exports", False)
-                ),
+                base_dir / f"ping_targets_{stamp}.csv"
             )
             self.call_from_thread(self._finish_network_export, (csv_path, None), None)
         except Exception as exc:

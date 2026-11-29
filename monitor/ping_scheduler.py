@@ -34,16 +34,14 @@ class TargetRole(StrEnum):
     GATEWAY = "gateway"
     PRIMARY = "primary"
     SECONDARY = "secondary"
-    LEAGUE = "league"
 
 
 _FAST_BACKOFF = (1.0, 2.0, 5.0, 15.0, 30.0)
 _SECONDARY_BACKOFF = (3.0, 6.0, 15.0, 30.0)
 _ROLE_PRIORITY = {
     TargetRole.GATEWAY: 0,
-    TargetRole.LEAGUE: 1,
-    TargetRole.PRIMARY: 2,
-    TargetRole.SECONDARY: 3,
+    TargetRole.PRIMARY: 1,
+    TargetRole.SECONDARY: 2,
 }
 
 
@@ -93,7 +91,7 @@ _FILTERABLE_ICMP_FAILURES = {PingStatus.TIMEOUT, PingStatus.UNREACHABLE}
 
 
 class PingScheduler:
-    """Schedule a gateway, up to five saved targets and one League target.
+    """Schedule a gateway and up to five saved targets.
 
     ``poll()`` is suitable for an existing application worker.  ``start()`` is
     a convenience background loop.  At most three probes and at most one probe
@@ -139,14 +137,11 @@ class PingScheduler:
         selection: TargetSelection,
         *,
         gateway_target: PingTarget | None = None,
-        league_target: PingTarget | None = None,
     ) -> None:
         """Atomically replace desired targets and invalidate changed work."""
 
         if len(selection.targets) > MAX_PERSISTENT_TARGETS:
             raise ValueError("too many persistent ping targets")
-        if league_target is not None and not league_target.ephemeral:
-            raise ValueError("the live League target must be ephemeral")
         desired: list[tuple[PingTarget, TargetRole]] = []
         if gateway_target is not None:
             desired.append((gateway_target, TargetRole.GATEWAY))
@@ -157,8 +152,6 @@ class PingScheduler:
                 else TargetRole.SECONDARY
             )
             desired.append((target, role))
-        if league_target is not None:
-            desired.append((league_target, TargetRole.LEAGUE))
         ids = [target.id for target, _ in desired]
         if len(set(ids)) != len(ids):
             raise ValueError("scheduler target ids must be unique")

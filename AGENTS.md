@@ -23,7 +23,7 @@ main.py (lazy) ─────┤      │   network, cameras, termux, settings 
 
 docker_cleaner/core.py (WSLDockerCleaner sync/async) ◄──────┐
 monitor/* (stalker, diagnostics, repairs, ports, speed,     ├──► mcp_server/server.py (FastMCP stdio)
-           network_health, lol)                             │
+           network_health)                                  │
 rtsp/* (camera_engine, scanner, xiongmai NetIP/P2P, video) ─┼──► varedura/camera_bridge.py (Mural sanitizado)
                                                             ├──► varedura/ai_vision/ (YOLONanoDetector + regras)
 varedura/termux_env.py (telemetria, hub, Termux:API) ───────┼──► aba Termux & notificações/share na TUI
@@ -49,7 +49,7 @@ varedura/updater.py (git auth + cooldown 6h + cron) ────────┘
 | `monitor/network_repairs.py` *(índice em `docs/rede.md`)* | Ações conservadoras e confirmadas (DNS, DHCP, reconexão, Wi-Fi, CA) | `RepairKind`, `RepairAction`, `RepairExecutor`, `list_repair_actions` |
 | `monitor/network_health.py` | Cálculo puro do score de saúde (0–100, tiers `S`–`F`) | `compute_health_score` |
 | `monitor/ping_targets.py` / `monitor/ping_scheduler.py` / `monitor/netinfo.py` | Catálogo/validação de alvos, escalonador com backoff (máx. 3 probes), gateway padrão (desktop + Android/Termux) | `TargetSelection`, `validate_host`, `PingScheduler`, `detect_default_gateway` |
-| `monitor/network_history.py` / `monitor/league_detector.py` | Histórico thread-safe por alvo (CSV/PDF, mascaramento `/24`/`/64`) e detecção LoL | `NetworkSessionHistory`, `mask_ip`, `LeagueMatchDetector`, `LeagueEndpoint` |
+| `monitor/network_history.py` | Histórico thread-safe por alvo (CSV/PDF) e utilitário de mascaramento `/24`/`/64` | `NetworkSessionHistory`, `mask_ip` |
 | `monitor/port_scanner.py` / `monitor/port_catalog.py` | Portas TCP/UDP em listening, conexões por processo, rótulos i18n amigáveis | `run_full_scan`, `get_listening_ports`, `describe_port`, `classify_exposure` |
 | `monitor/plan_profiles.py` / `monitor/data_usage.py` / `cli/textual_plans.py` | Perfis de plano (fixo/móvel) escolhidos pela rede ativa, franquia por ciclo, histórico de velocidade persistente e formulário de planos na TUI (detalhes em `docs/rede.md` §4) | `PlanProfile`, `select_profile`, `apply_profile`, `DataUsageTracker`, `samples_for_report`, `PlansMixin` |
 | `monitor/contract_compliance.py` / `monitor/contract_view.py` / `monitor/outage_log.py` / `monitor/tickets.py` / `cli/textual_contract.py` | Conformidade contratual em arquitetura hexagonal + view-model: núcleo puro com réguas por preset, evidência persistente (qualidade, quedas, chamados), estado pronto para qualquer interface e o painel Contrato da aba Rede (detalhes em `docs/rede.md` §4.1) | `evaluate_contract`, `PRESETS`, `build_contract_panel`, `ContractPanelState`, `OutageTracker`, `add_ticket`, `ContractMixin` |
