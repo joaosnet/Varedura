@@ -74,7 +74,7 @@ uv run main.py
 | Subsystem | Packages / Paths | Summary |
 |---|---|---|
 | **Docker & Textual TUI** | `docker_cleaner/`, `cli/`, `i18n/` | Sync/async Docker prune, Windows WSL2 sparse & VHDX compaction, unified Textual TUI (conditional Docker tab on Android/Termux), native SVG screenshot capture (`screenshots/`), PT/EN i18n |
-| **Network Suite** | `monitor/` | Continuous multi-target ICMP stalker, ANATEL-style PDF/CSV export, pure `compute_health_score` (`network_health.py`), root-cause diagnostics, confirmed repairs, port scanner, multi-provider speedtest, LoL match detector |
+| **Network Suite** | `monitor/` | Continuous multi-target ICMP stalker, ANATEL-style PDF/CSV export, pure `compute_health_score` (`network_health.py`), root-cause diagnostics, confirmed repairs, port scanner and multi-provider speedtest |
 | **Termux & Self-Updater** | `varedura/termux_env.py`, `varedura/updater.py`, `scripts/` | Android telemetry, tool/shortcut/Claro suite hub, background service toggles, `Termux:API` notifications/sharing, Android players (`vlc-android`, `termux-open`, `mpv --vo=tct`), `varedura-update` |
 | **Cameras & Edge AI** | `rtsp/`, `varedura/camera_bridge.py`, `varedura/ai_vision/` | Unified RTSP/iCSee/NetIP/Sofia P2P/ONVIF engine, local LAN scanner, sanitized HLS bridge, YOLO ONNX + geometric rules (`LineCrossing`, `ZoneIntrusion`, `Loitering`, heatmap) |
 | **MCP Server** | `mcp_server/` | Stdio FastMCP service (`docker_status`, `docker_quick_cleanup`, `docker_full_cleanup`, `port_scan`, `get_logs`) with confirmation gates |

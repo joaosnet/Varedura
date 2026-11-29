@@ -115,7 +115,7 @@ def test_corrupt_numeric_preferences_fall_back_before_first_compose(
     assert config["contracted_up"] == 100.0
 
 
-def test_v3_save_removes_legacy_scalar_and_preserves_privacy_flags(
+def test_v3_save_removes_legacy_scalar_and_preserves_app_ca(
     monkeypatch, tmp_path
 ):
     path = _set_prefs(
@@ -127,16 +127,103 @@ def test_v3_save_removes_legacy_scalar_and_preserves_privacy_flags(
         {
             "network_schema_version": 3,
             "target_onboarding_completed": True,
-            "selected_target_ids": ["lol_br1_api", "cloudflare_ipv4"],
-            "primary_target_id": "lol_br1_api",
+            "selected_target_ids": ["google_ipv4", "cloudflare_ipv4"],
+            "primary_target_id": "google_ipv4",
             "custom_targets": [],
-            "league_auto_detect": True,
-            "include_full_ip_exports": False,
             "app_ca_file": "corp.pem",
         }
     )
     stored = json.loads(path.read_text(encoding="utf-8"))["network"]
     assert "external_host" not in stored
-    assert stored["selected_target_ids"] == ["lol_br1_api", "cloudflare_ipv4"]
-    assert stored["include_full_ip_exports"] is False
+    assert stored["selected_target_ids"] == ["google_ipv4", "cloudflare_ipv4"]
     assert stored["app_ca_file"] == "corp.pem"
+
+
+# Compatibilidade: instalações antigas guardavam um alvo pré-definido e um
+# interruptor que não existem mais. Os ids/hosts abaixo são os valores legados
+# gravados em ``~/.varedura_prefs.json`` e só aparecem aqui e no descarte.
+_REMOVED_ID = "lol_br1_api"
+_REMOVED_HOST = "br1.api.riotgames.com"
+
+
+def test_removed_preset_in_old_prefs_is_dropped_silently(monkeypatch, tmp_path):
+    _set_prefs(
+        monkeypatch,
+        tmp_path,
+        {
+            "network": {
+                "network_schema_version": 3,
+                "target_onboarding_completed": True,
+                "selected_target_ids": [_REMOVED_ID, "cloudflare_ipv4", "google_ipv4"],
+                "primary_target_id": _REMOVED_ID,
+                "custom_targets": [],
+                "league_auto_detect": True,
+                "include_full_ip_exports": True,
+            }
+        },
+    )
+    config = ui_shared.load_network_config()
+    assert config["selected_target_ids"] == ["cloudflare_ipv4", "google_ipv4"]
+    assert config["primary_target_id"] == "cloudflare_ipv4"
+    assert config["target_onboarding_completed"]
+    assert "league_auto_detect" not in config
+    assert "include_full_ip_exports" not in config
+
+    selection = TargetSelection.from_config(config)
+    assert selection.selected_target_ids == ("cloudflare_ipv4", "google_ipv4")
+    assert selection.primary_target_id == "cloudflare_ipv4"
+    assert selection.onboarding_completed
+    assert "league_auto_detect" not in selection.to_config()
+
+
+def test_removed_preset_as_only_target_returns_to_onboarding(monkeypatch, tmp_path):
+    _set_prefs(
+        monkeypatch,
+        tmp_path,
+        {
+            "network": {
+                "network_schema_version": 4,
+                "target_onboarding_completed": True,
+                "selected_target_ids": [_REMOVED_ID],
+                "primary_target_id": _REMOVED_ID,
+                "league_auto_detect": True,
+            }
+        },
+    )
+    config = ui_shared.load_network_config()
+    assert config["selected_target_ids"] == []
+    assert config["primary_target_id"] == ""
+    assert not config["target_onboarding_completed"]
+    selection = TargetSelection.from_config(config)
+    assert not selection.targets
+    assert selection.primary_target_id is None
+
+
+def test_removed_preset_is_ignored_when_prefs_bypass_the_loader():
+    selection = TargetSelection.from_config(
+        {
+            "network_schema_version": 3,
+            "target_onboarding_completed": True,
+            "selected_target_ids": [_REMOVED_ID, "quad9_ipv4"],
+            "primary_target_id": _REMOVED_ID,
+            "league_auto_detect": True,
+        }
+    )
+    assert selection.selected_target_ids == ("quad9_ipv4",)
+    assert selection.primary_target_id == "quad9_ipv4"
+
+
+def test_removed_preset_host_in_legacy_config_is_discarded(monkeypatch, tmp_path):
+    _set_prefs(
+        monkeypatch,
+        tmp_path,
+        {"network": {"external_host": _REMOVED_HOST, "league_auto_detect": True}},
+    )
+    config = ui_shared.load_network_config()
+    assert config["selected_target_ids"] == []
+    assert config["custom_targets"] == []
+    assert not config["target_onboarding_completed"]
+
+    legacy = TargetSelection.from_config({"external_host": _REMOVED_HOST})
+    assert not legacy.targets
+    assert not legacy.onboarding_completed

@@ -202,7 +202,6 @@ async def test_settings_saves_auto_speed_interval(monkeypatch, tmp_path):
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     app = VareduraTextualApp()
@@ -330,7 +329,6 @@ async def test_background_switch_in_settings_drives_the_scheduler(monkeypatch, t
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     app = VareduraTextualApp()
@@ -395,7 +393,6 @@ async def test_speed_tab_shows_plan_history_including_background_runs(monkeypatc
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
             "plan_profiles": [HOME.to_dict()],
         }
     )

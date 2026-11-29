@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Iterable
 
-from monitor.ping_targets import PingProbeResult, PingTarget, TargetCategory
+from monitor.ping_targets import PingProbeResult, PingTarget
 
 
 def mask_ip(value: str) -> str:
@@ -97,15 +97,7 @@ class NetworkSessionHistory:
             )
         return dict(groups)
 
-    @staticmethod
-    def _private_host(
-        record: NetworkHistoryRecord, include_full_ips: bool
-    ) -> tuple[str, str]:
-        if include_full_ips or record.target_kind != TargetCategory.LEAGUE_MATCH.value:
-            return record.configured_host, record.resolved_ip
-        return mask_ip(record.configured_host), mask_ip(record.resolved_ip)
-
-    def export_csv(self, path: Path, *, include_full_ips: bool = False) -> Path:
+    def export_csv(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
@@ -131,7 +123,6 @@ class NetworkSessionHistory:
                 key=lambda key: (key[0], key[1], key[2] or ""),
             ):
                 for record in groups[group_key]:
-                    host, resolved = self._private_host(record, include_full_ips)
                     writer.writerow(
                         (
                             record.timestamp_utc.isoformat(),
@@ -139,8 +130,8 @@ class NetworkSessionHistory:
                             record.generation,
                             record.label,
                             record.target_kind,
-                            host,
-                            resolved,
+                            record.configured_host,
+                            record.resolved_ip,
                             record.remote_port or "",
                             record.probe_method,
                             record.status,
@@ -152,14 +143,12 @@ class NetworkSessionHistory:
                     )
         return path
 
-    def summary_rows(
-        self, *, include_full_ips: bool = False
-    ) -> list[tuple[str, str, str, str, str, str]]:
+    def summary_rows(self) -> list[tuple[str, str, str, str, str, str]]:
         """Uma linha por destino: (rótulo, amostras, mín, média, máx, perda)."""
         rows: list[tuple[str, str, str, str, str, str]] = []
         for (_target_id, _generation, _session), records in self.grouped().items():
             first = records[0]
-            host, _ = self._private_host(first, include_full_ips)
+            host = first.configured_host
             successful = [
                 record.latency_ms for record in records if record.latency_ms is not None
             ]
@@ -176,7 +165,7 @@ class NetworkSessionHistory:
             )
         return rows
 
-    def export_pdf(self, path: Path, *, include_full_ips: bool = False) -> Path:
+    def export_pdf(self, path: Path) -> Path:
         """Generate a compact report with one statistics block per target generation."""
         try:
             from reportlab.lib import colors
@@ -258,7 +247,7 @@ class NetworkSessionHistory:
         ]
         for (_target_id, generation, session_id), records in self.grouped().items():
             first = records[0]
-            host, _ = self._private_host(first, include_full_ips)
+            host = first.configured_host
             successful = [
                 record.latency_ms for record in records if record.latency_ms is not None
             ]
@@ -305,17 +294,14 @@ class NetworkSessionHistory:
         return path
 
     def export_bundle(
-        self,
-        directory: Path = Path("exports"),
-        *,
-        include_full_ips: bool = False,
+        self, directory: Path = Path("exports")
     ) -> tuple[Path, Path | None]:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         csv_path = directory / f"ping_targets_{stamp}.csv"
         pdf_path = directory / f"network_report_{stamp}.pdf"
-        self.export_csv(csv_path, include_full_ips=include_full_ips)
+        self.export_csv(csv_path)
         try:
-            self.export_pdf(pdf_path, include_full_ips=include_full_ips)
+            self.export_pdf(pdf_path)
         except ImportError:
             return csv_path, None
         return csv_path, pdf_path

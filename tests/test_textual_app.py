@@ -28,7 +28,6 @@ def isolated_ui_prefs(monkeypatch, tmp_path):
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     yield
@@ -451,19 +450,9 @@ def test_additional_targets_do_not_update_primary_health_sparkline():
     assert list(app._score_hist) == [90.0]
 
 
-def test_target_card_statistics_include_jitter_trend_and_live_league_ip():
-    from monitor.ping_targets import PingTarget, TargetCategory
-
+def test_target_card_statistics_include_jitter_and_trend():
     assert VareduraTextualApp._target_jitter([10.0, 20.0, 15.0]) == 7.5
     assert VareduraTextualApp._target_trend([10.0, 10.0, 20.0, 20.0]) == "↑"
-    league = PingTarget(
-        "league_match_test",
-        "League match",
-        "104.160.131.3",
-        TargetCategory.LEAGUE_MATCH,
-        ephemeral=True,
-    )
-    assert "104.160.131.3" in VareduraTextualApp._live_target_label(league)
 
 
 @pytest.mark.asyncio
@@ -485,7 +474,6 @@ async def test_network_cards_reflow_for_any_terminal_size(
             ],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     app = VareduraTextualApp()
@@ -541,40 +529,6 @@ def test_callback_from_previous_network_run_is_discarded():
     app._network_run_generation = 2
     app._accept_ping_result(object(), run_generation=1)
     assert app._target_latest == {}
-
-
-def test_late_league_callback_cannot_reenable_disabled_detector():
-    from monitor.league_detector import (
-        LeagueDetectionResult,
-        LeagueDetectorState,
-        LeagueEndpoint,
-    )
-
-    app = VareduraTextualApp()
-    app._network_run_generation = 1
-    app._league_detector_generation = 2
-    endpoint = LeagueEndpoint(
-        "104.160.131.3",
-        7001,
-        10,
-        "League of Legends.exe",
-        1.0,
-        "session",
-        1,
-    )
-    result = LeagueDetectionResult(LeagueDetectorState.ACTIVE, endpoint=endpoint)
-
-    # The preference check independently rejects a callback from the current
-    # detector after the switch is turned off.
-    app._network_config["league_auto_detect"] = False
-    app._accept_league_detection(result, run_generation=1, detector_generation=2)
-    assert app._league_target is None
-
-    # The detector token independently rejects an old callback after a new
-    # detector has already been started in the same network run.
-    app._network_config["league_auto_detect"] = True
-    app._accept_league_detection(result, run_generation=1, detector_generation=1)
-    assert app._league_target is None
 
 
 @pytest.mark.asyncio
@@ -1171,3 +1125,78 @@ def test_new_plan_defaults_follow_the_app_language():
     assert (_default_preset(), t("plans.currency_default")) == ("br_anatel", "R$")
     i18n_init("en")
     assert (_default_preset(), t("plans.currency_default")) == ("custom", "$")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(80, 24), (60, 30), (120, 45)])
+async def test_target_picker_keeps_list_and_buttons_visible(size):
+    app = VareduraTextualApp()
+    app._start_network = lambda: None
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        app._open_target_picker(onboarding=False)
+        await wait_until(lambda: app.screen.__class__.__name__ == "TargetPickerScreen", pilot)
+        await pilot.pause()
+        options = app.screen.query_one("#target-list")
+        # Em janela baixa a lista ficava sem altura nenhuma.
+        assert options.size.height >= 5 and options.option_count > 5
+        height = size[1]
+        for button_id in ("#target-save", "#target-cancel"):
+            region = app.screen.query_one(button_id).region
+            assert region.height > 0 and 0 <= region.y and region.bottom <= height
+
+
+@pytest.mark.asyncio
+async def test_ping_results_do_not_rebuild_unchanged_widgets(monkeypatch):
+    from monitor.ping_targets import PingProbeResult, PingStatus
+
+    app = VareduraTextualApp()
+    app._start_network = lambda: None
+    async with app.run_test(size=(120, 45)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-tabs", TabbedContent).active = "network"
+        await wait_until(lambda: "network" in app._hydrated_tabs, pilot)
+        monkeypatch.setattr(app, "_run_network_worker", lambda *a, **k: None)
+        monkeypatch.setattr(app, "_contract_observe_ping", lambda *a, **k: None)
+        VareduraTextualApp._start_network(app)
+        await pilot.pause()
+
+        table = app.query_one("#network-speed-table", DataTable)
+        clears = {"speed": 0, "flush": 0}
+        original_clear = table.clear
+        monkeypatch.setattr(
+            table,
+            "clear",
+            lambda *a, **k: clears.__setitem__("speed", clears["speed"] + 1)
+            or original_clear(*a, **k),
+        )
+        original_flush = app._flush_ping_render
+        monkeypatch.setattr(
+            app,
+            "_flush_ping_render",
+            lambda: clears.__setitem__("flush", clears["flush"] + 1) or original_flush(),
+        )
+
+        primary = app._primary_target_id
+
+        async def burst() -> None:
+            for index in range(30):
+                app._accept_ping_result(
+                    PingProbeResult(
+                        primary, 0, "1.1.1.1", PingStatus.SUCCESS, 0.0, 0.0,
+                        latency_ms=20.0 + index % 3,
+                    )
+                )
+            await pilot.pause()
+            await pilot.pause()
+
+        await burst()  # primeira rajada: pode desenhar a tabela uma vez
+        first = dict(clears)
+        assert 1 <= first["flush"] <= 3 and first["speed"] <= 1
+        await burst()
+        # 30 resultados no mesmo quadro viram poucos redesenhos, e a tabela de
+        # velocidade (sem dado novo) não é refeita.
+        assert clears["flush"] - first["flush"] <= 3
+        assert clears["speed"] == first["speed"]
+        assert app.query_one("#external-value").render() is not None
+        assert "2" in str(app.query_one("#external-value").render())

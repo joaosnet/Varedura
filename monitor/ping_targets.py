@@ -25,6 +25,9 @@ from typing import Any, Mapping, Sequence
 NETWORK_SCHEMA_VERSION = 3
 MAX_PERSISTENT_TARGETS = 5
 LEGACY_DEFAULT_HOST = "ec2.sa-east-1.amazonaws.com"
+# Host de um alvo pré-definido retirado do catálogo: um ``external_host`` legado
+# com esse valor volta ao onboarding em vez de virar alvo personalizado.
+_REMOVED_LEGACY_HOSTS = frozenset({"br1.api.riotgames.com"})
 
 
 class TargetCategory(StrEnum):
@@ -34,7 +37,6 @@ class TargetCategory(StrEnum):
     WEB = "web"
     GAME = "game"
     CUSTOM = "custom"
-    LEAGUE_MATCH = "league_match"
     GATEWAY = "gateway"
 
 
@@ -155,8 +157,8 @@ def validate_host(value: str) -> ValidatedTarget:
 class PingTarget:
     """A named ICMP destination.
 
-    ``ephemeral`` targets (the gateway and the current League match) must never
-    be persisted in :class:`TargetSelection`.
+    ``ephemeral`` targets (the gateway) must never be persisted in
+    :class:`TargetSelection`.
     """
 
     id: str
@@ -231,7 +233,6 @@ class PingSample:
 
 _FORTNITE_DESCRIPTION = "Endpoint regional de latencia publicado pela Epic."
 _WEB_WARNING = "Frontends/CDNs podem bloquear ICMP mesmo quando o site funciona."
-_LOL_WARNING = "Representa a rota publica/API BR1; nao e o servidor da partida atual."
 
 
 TARGET_CATALOG: tuple[PingTarget, ...] = (
@@ -362,13 +363,6 @@ TARGET_CATALOG: tuple[PingTarget, ...] = (
         TargetCategory.GAME,
         description=_FORTNITE_DESCRIPTION,
     ),
-    PingTarget(
-        "lol_br1_api",
-        "League of Legends - BR1",
-        "br1.api.riotgames.com",
-        TargetCategory.GAME,
-        warning=_LOL_WARNING,
-    ),
 )
 
 _CATALOG_BY_ID = {target.id: target for target in TARGET_CATALOG}
@@ -411,7 +405,6 @@ class TargetSelection:
 
     targets: tuple[PingTarget, ...] = ()
     primary_target_id: str | None = None
-    league_auto_detect: bool = True
     onboarding_completed: bool = False
 
     def __post_init__(self) -> None:
@@ -452,7 +445,6 @@ class TargetSelection:
             "selected_target_ids": list(self.selected_target_ids),
             "primary_target_id": self.primary_target_id,
             "custom_targets": custom_targets,
-            "league_auto_detect": self.league_auto_detect,
         }
 
     @classmethod
@@ -534,7 +526,6 @@ class TargetSelection:
         return cls(
             targets=tuple(targets),
             primary_target_id=primary,
-            league_auto_detect=bool(raw.get("league_auto_detect", True)),
             onboarding_completed=bool(
                 targets and raw.get("target_onboarding_completed", False)
             ),
@@ -545,22 +536,20 @@ class TargetSelection:
         old_host = raw.get("external_host", raw.get("external_ip", ""))
         if not isinstance(old_host, str):
             old_host = ""
-        if not old_host.strip() or old_host.strip().lower() == LEGACY_DEFAULT_HOST:
-            return cls(
-                league_auto_detect=bool(raw.get("league_auto_detect", True)),
-                onboarding_completed=False,
-            )
+        legacy = old_host.strip().lower()
+        if (
+            not legacy
+            or legacy == LEGACY_DEFAULT_HOST
+            or legacy.rstrip(".") in _REMOVED_LEGACY_HOSTS
+        ):
+            return cls(onboarding_completed=False)
         try:
             target = create_custom_target(old_host)
         except ValueError:
-            return cls(
-                league_auto_detect=bool(raw.get("league_auto_detect", True)),
-                onboarding_completed=False,
-            )
+            return cls(onboarding_completed=False)
         return cls(
             targets=(target,),
             primary_target_id=target.id,
-            league_auto_detect=bool(raw.get("league_auto_detect", True)),
             onboarding_completed=True,
         )
 

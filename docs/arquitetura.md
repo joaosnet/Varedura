@@ -14,7 +14,7 @@ main.py (lazy) ────────┤      └── captura de tela SVG na
 
 Núcleos compartilhados:
   ├── docker_cleaner/core.py   ──► Limpeza Docker, WSL sparse, compactação VHDX (Windows UAC / sudo)
-  ├── monitor/*                ──► Ping multi-alvo, diagnóstico, reparos, portas, speedtest, network_health, LoL, PDF ANATEL
+  ├── monitor/*                ──► Ping multi-alvo, diagnóstico, reparos, portas, speedtest, network_health, PDF ANATEL
   ├── rtsp/*                   ──► Descoberta RTSP/ONVIF/Xiongmai NetIP (:34567) / Sofia P2P + FFmpeg / Android players
   ├── varedura/ai_vision/*     ──► YOLONanoDetector (ONNX) + tracker IoU + regras espaciais + heatmap
   ├── varedura/termux_env.py   ──► Detecção Android/Termux, visibilidade Docker condicional, telemetria, hub & Termux:API
@@ -62,7 +62,7 @@ O ponto de entrada `main.py` é mantido intencionalmente livre de imports pesado
 - **Autenticação do `varedura-update` (`varedura/updater.py`)**: tokens (`GHG_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `~/.varedura_gh_token` com `chmod 0600`) nunca são gravados em `.git/config`, em scripts temporários persistentes nem em logs; o Git é invocado via `GIT_ASKPASS` efêmero lendo variável de ambiente e toda saída passa por `_redact_token()`.
 - **Ponte sanitizada (`varedura/camera_bridge.py`)**: único processo que lê credenciais e URLs RTSP brutas. O diretório `--output-dir` expõe somente IDs opacos, snapshots JPEG, segmentos HLS e `catalog.json` sanitizado; o canal `commands/inbox/` rejeita URLs e caminhos arbitrários.
 - **Guardrails do MCP (`mcp_server/server.py`)**: `docker_quick_cleanup` e `docker_full_cleanup` recusam executar sem `confirmed=True` e oferecem `dry_run=True`.
-- **Redação em logs e privacidade no histórico/grafo**: `rtsp/log.py` (`redact_sensitive`) remove senhas/URLs RTSP dos logs; `monitor/network_history.py` (`mask_ip`) mascara IPs como `/24` ou `/64` nas exportações; arquivos privados locais ficam fora do Git e do `graphify-out/graph.json`.
+- **Redação em logs e privacidade no histórico/grafo**: `rtsp/log.py` (`redact_sensitive`) remove senhas/URLs RTSP dos logs; `monitor/network_history.py` oferece `mask_ip` para mascarar IPs como `/24` ou `/64`; arquivos privados locais ficam fora do Git e do `graphify-out/graph.json`.
 
 ---
 

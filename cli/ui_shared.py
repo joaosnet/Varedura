@@ -216,8 +216,13 @@ _PRESET_HOST_IDS = {
     "2001:4860:4860::8888": "google_ipv6",
     "9.9.9.9": "quad9_ipv4",
     "2620:fe::fe": "quad9_ipv6",
-    "br1.api.riotgames.com": "lol_br1_api",
 }
+
+# Alvo pré-definido retirado do catálogo. Preferências antigas que ainda o citem
+# (id selecionado/primário ou ``external_host`` legado) são descartadas em
+# silêncio ao carregar; o próximo alvo válido assume como primário.
+_REMOVED_TARGET_IDS = frozenset({"lol_br1_api"})
+_REMOVED_LEGACY_HOSTS = frozenset({"br1.api.riotgames.com"})
 
 NETWORK_DEFAULTS: dict[str, object] = {
     "gateway_ip": "",  # empty -> autodetect on first run
@@ -231,8 +236,6 @@ NETWORK_DEFAULTS: dict[str, object] = {
     "selected_target_ids": [],
     "primary_target_id": "",
     "custom_targets": [],
-    "league_auto_detect": True,
-    "include_full_ip_exports": False,
     "app_ca_file": "",
     # v4: perfis de plano (fixo/móvel). ``contracted_*`` espelham o perfil fixo
     # por compatibilidade; ``active_profile_id`` vazio = escolha automática.
@@ -322,6 +325,7 @@ def load_network_config() -> dict:
             if (
                 legacy_host
                 and legacy_host.lower() != LEGACY_EXTERNAL_DEFAULT
+                and legacy_host.lower().rstrip(".") not in _REMOVED_LEGACY_HOSTS
                 and _valid_legacy_host(legacy_host)
             ):
                 preset_id = _PRESET_HOST_IDS.get(legacy_host.lower())
@@ -348,7 +352,11 @@ def load_network_config() -> dict:
     selected = config.get("selected_target_ids")
     if not isinstance(selected, list):
         selected = []
-    selected = [str(value) for value in selected if str(value).strip()][:5]
+    selected = [
+        str(value)
+        for value in selected
+        if str(value).strip() and str(value) not in _REMOVED_TARGET_IDS
+    ][:5]
     config["selected_target_ids"] = list(dict.fromkeys(selected))
 
     custom = config.get("custom_targets")
@@ -364,10 +372,6 @@ def load_network_config() -> dict:
     config["primary_target_id"] = primary
     config["target_onboarding_completed"] = bool(
         config.get("target_onboarding_completed") and config["selected_target_ids"]
-    )
-    config["league_auto_detect"] = bool(config.get("league_auto_detect", True))
-    config["include_full_ip_exports"] = bool(
-        config.get("include_full_ip_exports", False)
     )
     config["app_ca_file"] = _verified_stored_app_ca(config.get("app_ca_file", ""))
     try:

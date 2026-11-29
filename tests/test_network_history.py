@@ -34,31 +34,6 @@ def test_history_groups_targets_generations_and_sessions():
     assert len(history.grouped()) == 3
 
 
-def test_league_exports_mask_ips_by_default(tmp_path):
-    target = PingTarget(
-        "league_match_session",
-        "League match",
-        "104.160.131.3",
-        TargetCategory.LEAGUE_MATCH,
-        ephemeral=True,
-    )
-    history = NetworkSessionHistory()
-    history.add_result(
-        _result(target, generation=1, latency=35),
-        target,
-        remote_port=5001,
-        session_id="session-1",
-    )
-
-    masked = history.export_csv(tmp_path / "masked.csv").read_text(encoding="utf-8")
-    full = history.export_csv(tmp_path / "full.csv", include_full_ips=True).read_text(
-        encoding="utf-8"
-    )
-    assert "104.160.131.0/24" in masked
-    assert "104.160.131.3" not in masked
-    assert "104.160.131.3" in full
-
-
 def test_mask_ip_supports_ipv4_ipv6_and_hostnames():
     assert mask_ip("203.0.113.42") == "203.0.113.0/24"
     assert mask_ip("2001:db8:1234:5678::1") == "2001:db8:1234:5678::/64"

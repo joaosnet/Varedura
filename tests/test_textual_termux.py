@@ -97,7 +97,6 @@ def isolated_termux_env(monkeypatch, tmp_path):
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": False,
         }
     )
     yield
@@ -391,7 +390,7 @@ async def test_termux_onboarding_non_blocking_f12_and_screenshot(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_termux_lol_disabled_and_outage_notifications(monkeypatch):
+async def test_termux_outage_notifications(monkeypatch):
     import monitor.ping_scheduler as ping_scheduler
     import monitor.port_scanner as scanner
     from monitor.ping_targets import PingProbeResult, PingStatus, PingTarget, TargetCategory
@@ -416,7 +415,6 @@ async def test_termux_lol_disabled_and_outage_notifications(monkeypatch):
             "selected_target_ids": ["cloudflare_ipv4"],
             "primary_target_id": "cloudflare_ipv4",
             "custom_targets": [],
-            "league_auto_detect": True,
         }
     )
 
@@ -425,9 +423,6 @@ async def test_termux_lol_disabled_and_outage_notifications(monkeypatch):
         await pilot.pause()
         app.query_one("#main-tabs", TabbedContent).active = "network"
         await wait_until(lambda: app.network_running, pilot)
-
-        # LeagueMatchDetector must stay disabled on Android
-        assert app._league_detector is None
 
         target = PingTarget("cloudflare_ipv4", "Cloudflare", "1.1.1.1", TargetCategory.INFRASTRUCTURE)
         app._target_map["cloudflare_ipv4"] = target

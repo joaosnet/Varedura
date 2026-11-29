@@ -41,23 +41,30 @@ class TargetPickerScreen(ModalScreen[dict | None]):
     }
     #target-picker {
         width: 86;
-        max-width: 95%;
-        height: 90%;
+        max-width: 100%;
+        height: 100%;
+        max-height: 100%;
         border: round $primary;
         background: $surface;
-        padding: 1 2;
+        padding: 0 1;
+        overflow-y: auto;
     }
     #target-search, #target-custom {
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #target-list {
         height: 1fr;
+        min-height: 7;
         border: solid $surface-lighten-2;
-        margin-bottom: 1;
     }
-    #target-primary-row, #target-custom-row, #target-actions {
+    #target-primary-row, #target-custom-row {
         height: auto;
-        margin-bottom: 1;
+    }
+    /* Salvar/Cancelar ficam sempre à vista; o resto rola se a janela for baixa. */
+    #target-actions {
+        dock: bottom;
+        height: auto;
+        background: $surface;
     }
     #target-primary-row Label, #target-custom-row Label {
         width: 18;
@@ -72,7 +79,7 @@ class TargetPickerScreen(ModalScreen[dict | None]):
     }
     #target-message {
         height: auto;
-        min-height: 2;
+        min-height: 1;
         color: $text-muted;
     }
     """
@@ -245,7 +252,6 @@ class TargetPickerScreen(ModalScreen[dict | None]):
         selection = TargetSelection(
             targets=targets,
             primary_target_id=self._primary,
-            league_auto_detect=bool(self._config.get("league_auto_detect", True)),
             onboarding_completed=True,
         )
         self.dismiss(selection.to_config())
