@@ -365,7 +365,7 @@ install_varedura() {
     local uv_cmd
     uv_cmd="$(command -v uv || echo "uv")"
 
-    if "$uv_cmd" tool install "$source" --force --compile-bytecode --python "3.14+gil" 2>&1; then
+    if "$uv_cmd" tool install "$source" --force --compile-bytecode --python "3.14t" 2>&1; then
         refresh_path
         return 0
     else

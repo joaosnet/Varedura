@@ -81,7 +81,7 @@ varedura/updater.py (git auth + cooldown 6h + cron) ────────┘
 
 ## 4. Invariantes (não quebrar)
 
-- **Ferramenta global editable (`uv tool`)**: instalado via `uv tool install --editable ".[browser-speedtest]"`. Sempre que `pyproject.toml` mudar dependências, extras ou scripts, execute `uv tool upgrade varedura`. Nunca use `python`/`pip` nus no desktop; use `uv run ...` e mantenha o extra `browser-speedtest` (`selenium`).
+- **Ferramenta global editable (`uv tool`)**: instalado via `uv tool install --editable ".[browser-speedtest]" --python 3.14t` (Python 3.14 sem GIL, a variante escolhida para o projeto; `.python-version` e os instaladores pedem a mesma). Sempre que `pyproject.toml` mudar dependências, extras ou scripts, execute `uv tool upgrade varedura`. Nunca use `python`/`pip` nus no desktop; use `uv run ...` e mantenha o extra `browser-speedtest` (`selenium`).
 - **Startup lazy (`tests/test_startup_lazy.py`)**: `import main` não pode importar `rich`, `textual`, `monitor.*`, `requests`, `selenium`, `PIL` ou `rtsp.scanner`; `import cli.textual_app` e o 1º frame do `VareduraTextualApp` não fazem I/O externo nem carregam backends pesados; `varedura/termux_env.py` e `varedura/updater.py` mantêm apenas imports stdlib sem I/O no import; `get_speed_tester()` ocioso não instancia provedores.
 - **Segurança & elevação**: nunca contorne UAC (`is_admin()`/`run_as_admin()`) nem execute operações destrutivas (`docker system prune`, `taskkill /F`, `wsl --shutdown`, `Optimize-VHD`) sem confirmação explícita; em testes, sempre mocke `subprocess` e `ctypes`.
 - **Segurança do updater (`varedura/updater.py`)**: nunca grave tokens GitHub (`GHG_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN` ou `~/.varedura_gh_token`) em `.git/config`, scripts temporários persistentes ou logs; use `GIT_ASKPASS` efêmero via env e redija segredos na saída.
@@ -113,6 +113,7 @@ graphify update .                                 # Atualiza grafo AST após edi
 - No CI, `ruff check .` é bloqueante e `ruff format --check .` é informativo (`continue-on-error: true`).
 - `selenium` (`browser-speedtest`) é opcional: sem ele, `BrasilBandaLargaProvider` e `SimetProvider` retornam `is_available() == False` e fazem fallback HTTP; no Termux ARM64 o Selenium não é instalado.
 - `should_show_docker_tab()` oculta a aba `docker` no Android/Termux quando o binário `docker` não está disponível (salvo se `VAREDURA_SHOW_DOCKER=1`).
+- O projeto roda no Python 3.14 **sem GIL** (`3.14t`): pedir só `3.14` ao `uv` pode cair na variante com ou sem GIL conforme o que estiver instalado, então sempre use `3.14t`. Uma dependência sem versão para essa variante faz a instalação falhar ou religa o GIL; confira com `sys._is_gil_enabled()`.
 - `[tool.uv]` contém override de `pywin32>=999` no Windows por compatibilidade com Python 3.14 free-threaded (`cp314t`).
 
 ## graphify

@@ -13,7 +13,7 @@ O projeto exige **Python ≥ 3.14.2** e usa **`uv`** como gerenciador canônico 
 uv sync --dev --extra browser-speedtest
 
 # Instalação global editable para usar `varedura`, `varedura-camera-bridge` e `varedura-update` em qualquer diretório
-uv tool install --editable ".[browser-speedtest]"
+uv tool install --editable ".[browser-speedtest]" --python 3.14t
 ```
 
 Sempre que alterar `dependencies`, `optional-dependencies` ou `[project.scripts]` em [pyproject.toml](../pyproject.toml), atualize o pacote global:
