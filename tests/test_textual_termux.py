@@ -258,14 +258,24 @@ async def test_termux_tool_launcher_modes_and_arg_guard(monkeypatch):
     monkeypatch.setattr("varedura.termux_env.discover_termux_tools", lambda: tools)
     runs: list[list[str]] = []
     popens: list[list[str]] = []
-    monkeypatch.setattr(
-        "cli.textual_termux.subprocess.run",
-        lambda cmd, **kw: runs.append(list(cmd)) or type("P", (), {"returncode": 0})(),
-    )
-    monkeypatch.setattr(
-        "cli.textual_termux.subprocess.Popen",
-        lambda cmd, **kw: popens.append(list(cmd)) or type("P", (), {"pid": 999})(),
-    )
+    launcher = {tool.command[0] for tool in tools}
+
+    # O patch atinge o módulo ``subprocess`` inteiro: só registra os comandos do
+    # lançador, senão um ping de fundo do app entra na lista (falha no Linux).
+    def fake_run(cmd, **kw):
+        if cmd and cmd[0] in launcher:
+            runs.append(list(cmd))
+            return type("P", (), {"returncode": 0})()
+        raise OSError("subprocess bloqueado neste teste")
+
+    def fake_popen(cmd, **kw):
+        if cmd and cmd[0] in launcher:
+            popens.append(list(cmd))
+            return type("P", (), {"pid": 999})()
+        raise OSError("subprocess bloqueado neste teste")
+
+    monkeypatch.setattr("cli.textual_termux.subprocess.run", fake_run)
+    monkeypatch.setattr("cli.textual_termux.subprocess.Popen", fake_popen)
 
     app = VareduraTextualApp()
     async with app.run_test(size=(56, 36)) as pilot:

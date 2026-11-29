@@ -76,11 +76,13 @@ class MockNetIPServer:
         self.port = self.sock.getsockname()[1]
         self.host = host
         self.running = True
+        # Escuta antes de subir a thread: o cliente pode conectar antes de a
+        # thread rodar, e sem listen() a conexão é recusada (falha no Linux).
+        self.sock.listen(5)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def _run(self):
-        self.sock.listen(5)
         self.sock.settimeout(0.5)
         while self.running:
             try:

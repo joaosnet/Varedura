@@ -291,10 +291,15 @@ async def test_cameras_rtsp_snapshot_mpv_and_copy(monkeypatch):
             "cli.textual_cameras.comando_mpv_terminal",
             lambda url: ["mpv", "--vo=tct", url],
         )
-        monkeypatch.setattr(
-            "cli.textual_cameras.subprocess.run",
-            lambda cmd, **kwargs: mpv_cmds.append(list(cmd)) or type("P", (), {"returncode": 0})(),
-        )
+        # O patch atinge o módulo ``subprocess`` inteiro: registra só o mpv,
+        # senão um comando de fundo do app (ping, rota) entra na lista.
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == "mpv":
+                mpv_cmds.append(list(cmd))
+                return type("P", (), {"returncode": 0})()
+            raise OSError("subprocess bloqueado neste teste")
+
+        monkeypatch.setattr("cli.textual_cameras.subprocess.run", fake_run)
         monkeypatch.setattr(
             "cli.textual_cameras.copy_to_clipboard",
             lambda text: copied.append(text) or True,
@@ -341,10 +346,15 @@ async def test_cameras_rede_action_bar_and_empty_selection(monkeypatch):
             "cli.textual_cameras.comando_mpv_terminal",
             lambda url: ["mpv", "--vo=tct", url],
         )
-        monkeypatch.setattr(
-            "cli.textual_cameras.subprocess.run",
-            lambda cmd, **kwargs: mpv_cmds.append(list(cmd)) or type("P", (), {"returncode": 0})(),
-        )
+        # O patch atinge o módulo ``subprocess`` inteiro: registra só o mpv,
+        # senão um comando de fundo do app (ping, rota) entra na lista.
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == "mpv":
+                mpv_cmds.append(list(cmd))
+                return type("P", (), {"returncode": 0})()
+            raise OSError("subprocess bloqueado neste teste")
+
+        monkeypatch.setattr("cli.textual_cameras.subprocess.run", fake_run)
         monkeypatch.setattr(
             "cli.textual_cameras.copy_to_clipboard",
             lambda text: copied.append(text) or True,
