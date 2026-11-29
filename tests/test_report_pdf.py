@@ -385,3 +385,28 @@ def test_non_brazilian_reference_has_no_brazilian_regulator_text(tmp_path):
         _simple_payload("br_anatel", now), tmp_path / "br.pdf"
     )
     assert "ANATEL" in _extract_text(_pdf_reader(out_pdf))
+
+
+def test_dates_follow_the_report_language(tmp_path):
+    pytest.importorskip("reportlab")
+    from i18n import format_datetime
+    from i18n import init as i18n_init
+
+    now = datetime.datetime(2026, 4, 3, 14, 5, 0)  # 3 de abril: 03/04 é ambíguo
+    assert format_datetime(now, "%d/%m/%Y %H:%M") == "03/04/2026 14:05"
+    out_pdf, _warnings = build_consumer_report_pdf(
+        _simple_payload("br_anatel", now), tmp_path / "pt.pdf"
+    )
+    assert "03/04/2026" in _extract_text(_pdf_reader(out_pdf))
+
+    i18n_init("en")
+    assert format_datetime(now, "%d/%m/%Y %H:%M") == "2026-04-03 14:05"
+    assert format_datetime(now, "%d/%m %H:%M") == "04-03 14:05"
+    out_pdf, _warnings = build_consumer_report_pdf(
+        _simple_payload("measure_only", now), tmp_path / "en.pdf"
+    )
+    reader = _pdf_reader(out_pdf)
+    text = _extract_text(reader)
+    assert "2026-04-03" in text and "03/04/2026" not in text
+    fields = reader.get_fields() or {}
+    assert str(fields["cliente_data"].get("/V")) == "2026-04-03"

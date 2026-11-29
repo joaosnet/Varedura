@@ -371,7 +371,7 @@ function Install-Varedura {
     if (-not $uvCmd) { $uvCmd = "uv" }
 
     try {
-        $result = & $uvCmd tool install $source --force --python ">=3.14" 2>&1
+        $result = & $uvCmd tool install $source --force --python "3.14" 2>&1
         $exitCode = $LASTEXITCODE
         if ($result) { Write-Host ($result -join "`n") }
 
