@@ -376,12 +376,19 @@ async def test_cameras_rede_action_bar_and_empty_selection(monkeypatch):
         from contextlib import nullcontext
 
         monkeypatch.setattr(app, "suspend", lambda: nullcontext())
-        for btn_id in ("#btn-rede-snap", "#btn-rede-mpv", "#btn-rede-copy"):
+        # Um botão por vez, esperando o efeito de cada um: três cliques em
+        # sequência dependiam do tempo de layout e falhavam no CI do Linux.
+        await wait_until(lambda: tabela.row_count == 1, pilot)
+        for btn_id, effect in (
+            ("#btn-rede-snap", snaps),
+            ("#btn-rede-mpv", mpv_cmds),
+            ("#btn-rede-copy", copied),
+        ):
             app.query_one(btn_id).scroll_visible(animate=False)
             await pilot.pause()
             await pilot.click(btn_id)
+            await wait_until(lambda effect=effect: len(effect) == 1, pilot)
 
-        await wait_until(lambda: len(snaps) == 1, pilot)
         assert snaps == [cam_url]
         assert mpv_cmds == [["mpv", "--vo=tct", cam_url]]
         assert copied == [cam_url]
