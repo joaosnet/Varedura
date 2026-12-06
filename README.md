@@ -77,7 +77,7 @@ uv run main.py
 | **Network Suite** | `monitor/` | Continuous multi-target ICMP stalker, ANATEL-style PDF/CSV export, pure `compute_health_score` (`network_health.py`), root-cause diagnostics, confirmed repairs, port scanner and multi-provider speedtest |
 | **Termux & Self-Updater** | `varedura/termux_env.py`, `varedura/updater.py`, `scripts/` | Android telemetry, tool/shortcut/Claro suite hub, background service toggles, `Termux:API` notifications/sharing, Android players (`vlc-android`, `termux-open`, `mpv --vo=tct`), `varedura-update` |
 | **Cameras & Edge AI** | `rtsp/`, `varedura/camera_bridge.py`, `varedura/ai_vision/` | Unified RTSP/iCSee/NetIP/Sofia P2P/ONVIF engine, local LAN scanner, sanitized HLS bridge, YOLO ONNX + geometric rules (`LineCrossing`, `ZoneIntrusion`, `Loitering`, heatmap) |
-| **MCP Server** | `mcp_server/` | Stdio FastMCP service (`docker_status`, `docker_quick_cleanup`, `docker_full_cleanup`, `port_scan`, `get_logs`) with confirmation gates |
+| **MCP Server** | `mcp_server/` | Stdio FastMCP service (`docker_status`, `docker_quick_cleanup`, `docker_full_cleanup`, `disk_overview`, `disk_top` (WizTree), `disk_cleanup` (BleachBit), `port_scan`, `get_logs`) with confirmation gates |
 
 ---
 

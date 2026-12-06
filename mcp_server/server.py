@@ -1,9 +1,12 @@
 """
 Varedura MCP Server
 
-Exposes Varedura tools via the Model Context Protocol so that AI agents
-(e.g. GitHub Copilot CLI) can interact with Docker cleanup, port scanning,
-and system monitoring using the same underlying logic as the TUI.
+Exposes Varedura tools to AI agents over the Model Context Protocol: Docker cleanup,
+disk space (internal drives, WizTree folder sizes, BleachBit cleanup), port scanning
+and logs, using the same logic as the TUI.
+
+Answers are compact JSON (no indentation, short keys, bounded lists) so each call
+costs the agent few tokens.
 
 Usage:
     uv run python -m mcp_server          # stdio transport (default)
@@ -20,17 +23,23 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from rich.console import Console
 from docker_cleaner.core import WSLDockerCleaner
+from varedura import disk_tools
 
 mcp = FastMCP(
     "Varedura",
-    version="1.0.0",
-    description="Docker cleanup, port scanning and system monitoring tools",
+    version="1.1.0",
+    description="Docker cleanup, disk space, port scanning and logs",
 )
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _j(data: Any) -> str:
+    """Compact JSON: the agent pays for every character it reads."""
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
 
 def _run_cmd(command: Sequence[str] | str, timeout: int = 120) -> dict[str, Any]:
     """Run a command without a shell and return structured result."""
@@ -61,27 +70,20 @@ def _is_docker_running() -> bool:
 
 
 def _confirmation_required(tool: str, actions: list[str]) -> str:
-    """Response returned when a destructive tool is called without confirmation.
+    """A destructive tool called without confirmation: nothing ran.
 
-    The calling agent MUST surface these actions to the human user and obtain
-    explicit consent before re-invoking the tool with ``confirmed=True``.
+    The calling agent MUST surface these actions to the human user (or act within an
+    explicit standing authorization) before calling again with ``confirmed=True``.
     """
-    return json.dumps(
+    return _j(
         {
             "executed": False,
             "requires_confirmation": True,
             "tool": tool,
             "destructive": True,
             "actions": actions,
-            "message": (
-                "This is a destructive operation and was NOT executed. Present the "
-                "listed actions to the user, obtain explicit confirmation, then call "
-                "this tool again with confirmed=true. Use dry_run=true to preview "
-                "the impact without executing."
-            ),
-        },
-        indent=2,
-        ensure_ascii=False,
+            "message": "Not executed. Get the user's explicit approval, then call again with confirmed=true.",
+        }
     )
 
 
@@ -93,37 +95,31 @@ def _dry_run_preview(tool: str, actions: list[str], extra: dict[str, Any] | None
         "tool": tool,
         "destructive": True,
         "actions": actions,
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
     }
     if extra:
         payload.update(extra)
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return _j(payload)
 
 
 # ---------------------------------------------------------------------------
-# Tools
+# Docker
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
 def docker_status() -> str:
-    """Get Docker system disk usage and container/image/volume counts.
-
-    Returns a summary of `docker system df` plus running container list.
-    Useful for understanding current Docker resource usage before cleanup.
-    """
+    """Docker disk usage (`docker system df`) and running containers."""
     if not _is_docker_running():
-        return json.dumps({"error": "Docker is not running"}, indent=2)
+        return _j({"error": "Docker is not running"})
 
     df = _run_cmd(["docker", "system", "df"])
     ps = _run_cmd(["docker", "ps", "--format", "{{.ID}}  {{.Image}}  {{.Status}}  {{.Names}}"])
 
-    return json.dumps(
+    return _j(
         {
             "disk_usage": df["stdout"],
             "running_containers": ps["stdout"] or "No running containers",
-        },
-        indent=2,
-        ensure_ascii=False,
+        }
     )
 
 
@@ -138,23 +134,9 @@ _QUICK_CLEANUP_ACTIONS = [
 
 @mcp.tool()
 def docker_quick_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
-    """Run a quick Docker cleanup: prune containers, images, volumes, networks, and build cache.
-
-    ⚠️  DESTRUCTIVE: removes all stopped containers, unused images, unused
-    volumes, unused networks, and build cache. Running containers are preserved.
-
-    Guardrails (the agent MUST respect these):
-    - Without ``confirmed=True`` the tool does NOT execute; it returns the list
-      of actions so you can ask the user for explicit confirmation first.
-    - ``dry_run=True`` previews the impact (and current disk usage) without
-      removing anything.
-
-    Args:
-        confirmed: Set True only after the user has explicitly approved the cleanup.
-        dry_run: Preview the actions and current Docker disk usage without executing.
-
-    Returns the space reclaimed by each step (when executed).
-    """
+    """DESTRUCTIVE: prune stopped containers, unused images, volumes, networks and build cache
+    (running containers are kept). Runs only with confirmed=true after the user's approval;
+    dry_run=true previews with current usage."""
     if dry_run:
         usage = _run_cmd(["docker", "system", "df"])["stdout"] if _is_docker_running() else None
         return _dry_run_preview(
@@ -167,11 +149,7 @@ def docker_quick_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
         return _confirmation_required("docker_quick_cleanup", _QUICK_CLEANUP_ACTIONS)
 
     if not _is_docker_running():
-        return json.dumps(
-            {"executed": False, "success": False, "error": "Docker is not running"},
-            indent=2,
-            ensure_ascii=False,
-        )
+        return _j({"executed": False, "success": False, "error": "Docker is not running"})
 
     cleaner = WSLDockerCleaner()
     if hasattr(cleaner, "console"):
@@ -180,16 +158,14 @@ def docker_quick_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
         success = cleaner.docker_cleanup(
             steps=("containers", "images", "volumes", "networks", "system", "builder")
         )
-        return json.dumps(
+        return _j(
             {
                 "executed": True,
                 "success": success,
                 "running_containers_preserved": True,
                 "steps": [result.to_dict() for result in cleaner.last_cleanup_results],
-                "timestamp": datetime.now().isoformat(),
-            },
-            indent=2,
-            ensure_ascii=False,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+            }
         )
     finally:
         if hasattr(cleaner, "close"):
@@ -205,24 +181,9 @@ _FULL_CLEANUP_ACTIONS = [
 
 @mcp.tool()
 def docker_full_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
-    """Run full Docker cleanup including WSL shutdown and VHDX compaction (Windows).
-
-    ⚠️  DESTRUCTIVE & REQUIRES ADMIN: In addition to quick cleanup, this also:
-    1. Stops Docker Desktop and WSL
-    2. Compacts VHDX disk files to reclaim physical disk space
-
-    On Linux/macOS, performs quick cleanup + Docker service restart.
-    VHDX compaction requires administrator privileges on Windows.
-
-    Guardrails (the agent MUST respect these):
-    - Without ``confirmed=True`` the tool does NOT execute; it returns the list
-      of actions so you can ask the user for explicit confirmation first.
-    - ``dry_run=True`` previews the impact without executing anything.
-
-    Args:
-        confirmed: Set True only after the user has explicitly approved the full cleanup.
-        dry_run: Preview the actions without executing.
-    """
+    """DESTRUCTIVE, needs admin on Windows: quick cleanup, then stop Docker/WSL and compact
+    the VHDX files (Linux/macOS: restart Docker). Runs only with confirmed=true after the
+    user's approval; dry_run=true previews."""
     if dry_run:
         return _dry_run_preview("docker_full_cleanup", _FULL_CLEANUP_ACTIONS)
 
@@ -230,11 +191,7 @@ def docker_full_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
         return _confirmation_required("docker_full_cleanup", _FULL_CLEANUP_ACTIONS)
 
     if not _is_docker_running():
-        return json.dumps(
-            {"executed": False, "success": False, "error": "Docker is not running"},
-            indent=2,
-            ensure_ascii=False,
-        )
+        return _j({"executed": False, "success": False, "error": "Docker is not running"})
 
     cleaner = WSLDockerCleaner()
     if hasattr(cleaner, "console"):
@@ -247,103 +204,148 @@ def docker_full_cleanup(confirmed: bool = False, dry_run: bool = False) -> str:
         stop_success = cleaner.stop_docker_wsl()
         compact_success = cleaner.compact_vhdx_files()
 
-        full_result: dict[str, Any] = {
-            "executed": True,
-            "success": quick_success and stop_success and compact_success,
-            "running_containers_preserved": True,
-            "quick_cleanup": {
-                "success": quick_success,
-                "steps": quick_steps,
-            },
-            "docker_wsl_shutdown": {"success": stop_success},
-            "vhdx_compaction": {
-                "success": compact_success,
-                "steps": [result.to_dict() for result in cleaner.last_compaction_results],
-            },
-            "timestamp": datetime.now().isoformat(),
-        }
-        return json.dumps(full_result, indent=2, ensure_ascii=False)
+        return _j(
+            {
+                "executed": True,
+                "success": quick_success and stop_success and compact_success,
+                "running_containers_preserved": True,
+                "quick_cleanup": {"success": quick_success, "steps": quick_steps},
+                "docker_wsl_shutdown": {"success": stop_success},
+                "vhdx_compaction": {
+                    "success": compact_success,
+                    "steps": [result.to_dict() for result in cleaner.last_compaction_results],
+                },
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
     finally:
         if hasattr(cleaner, "close"):
             cleaner.close()
 
 
-@mcp.tool()
-def port_scan() -> str:
-    """Scan listening TCP/UDP ports and top processes by connection count.
+# ---------------------------------------------------------------------------
+# Disk space (internal drives only; USB drives are left out)
+# ---------------------------------------------------------------------------
 
-    Returns structured data with:
-    - Listening TCP ports (port, process, address)
-    - Listening UDP ports
-    - Top processes by established connection count
-    - Summary totals
-    """
+@mcp.tool()
+def disk_overview() -> str:
+    """Internal drives with size, free GB and free %. External (USB) drives are excluded."""
+    return _j({"drives": disk_tools.internal_drives()})
+
+
+@mcp.tool()
+def disk_top(path: str = "C:\\", top: int = 15, refresh: bool = False) -> str:
+    """Largest subfolders of `path` (allocated GB, file count), from a WizTree scan of its
+    drive. The scan (~2 min) is cached for 60 min, so drilling down is instant; pass
+    refresh=true after a cleanup."""
+    top = min(max(1, top), 50)
+    try:
+        csv_path, age = disk_tools.scan_drive(path, max_age_min=0 if refresh else 60)
+    except (FileNotFoundError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        return _j({"error": str(e)})
+    folders = disk_tools.load_scan(csv_path)
+    current = disk_tools.find_folder(folders, path)
+    rows = disk_tools.children(folders, path, top)
+    return _j(
+        {
+            "path": path,
+            "gb": round(current.size / disk_tools.GB, 2) if current else None,
+            "scan_age_min": round(age),
+            "cols": ["path", "gb", "files"],
+            "top": [[f.path, round(f.size / disk_tools.GB, 2), f.files] for f in rows],
+        }
+    )
+
+
+@mcp.tool()
+def disk_cleanup(
+    cleaners: list[str] | None = None,
+    clean: bool = False,
+    confirmed: bool = False,
+    allow_extra: bool = False,
+) -> str:
+    """BleachBit cleanup. Default: preview only (bytes and files it would free) for the safe
+    list: temp files, logs, thumbnails, browser/app caches, crash reports. Cookies,
+    passwords, history and sessions are always refused. clean=true deletes and needs
+    confirmed=true; cleaners outside the safe list need allow_extra=true."""
+    exe = disk_tools.find_bleachbit()
+    if not exe:
+        return _j({"error": "BleachBit not found (install: winget install BleachBit.BleachBit)"})
+    available = disk_tools.list_cleaners(exe)
+    accepted, rejected = disk_tools.check_cleaners(cleaners, available, allow_extra)
+    if not accepted:
+        return _j({"executed": False, "rejected": rejected})
+    if clean and not confirmed:
+        return _confirmation_required("disk_cleanup", [f"BleachBit --clean {name}" for name in accepted])
+    summary = disk_tools.run_bleachbit(exe, accepted, clean=clean)
+    return _j(
+        {
+            "executed": clean,
+            "mode": "clean" if clean else "preview",
+            "cleaners": accepted,
+            "rejected": rejected or None,
+            **summary,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Network and logs
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def port_scan(limit: int = 20) -> str:
+    """Listening TCP/UDP ports (up to `limit` each) and top processes by connections."""
+    limit = min(max(1, limit), 100)
     try:
         from monitor.port_scanner import run_full_scan
 
         state = run_full_scan()
-        data = {
-            "total_tcp": state.total_tcp,
-            "total_udp": state.total_udp,
-            "total_established": state.total_established,
-            "last_scan_time": state.last_scan_time,
-            "listening_tcp": [
-                {"port": p.porta, "process": p.processo, "address": p.endereco}
-                for p in state.listening_tcp[:20]
-            ],
-            "listening_udp": [
-                {"port": p.porta, "process": p.processo, "address": p.endereco}
-                for p in state.listening_udp[:20]
-            ],
-            "top_connections": [
-                {
-                    "process": pc.nome,
-                    "connections": pc.conexoes,
-                    "ram_mb": round(pc.memoria_mb, 1),
-                }
-                for pc in state.top_connections
-            ],
-        }
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return _j(
+            {
+                "total_tcp": state.total_tcp,
+                "total_udp": state.total_udp,
+                "total_established": state.total_established,
+                "last_scan_time": state.last_scan_time,
+                "cols": ["port", "process", "address"],
+                "listening_tcp": [[p.porta, p.processo, p.endereco] for p in state.listening_tcp[:limit]],
+                "listening_udp": [[p.porta, p.processo, p.endereco] for p in state.listening_udp[:limit]],
+                "top_connections": [
+                    {"process": pc.nome, "connections": pc.conexoes, "ram_mb": round(pc.memoria_mb, 1)}
+                    for pc in state.top_connections
+                ],
+            }
+        )
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=2)
+        return _j({"error": str(e)})
 
 
 @mcp.tool()
 def get_logs(lines: int = 50) -> str:
-    """Get recent Varedura log entries.
-
-    Args:
-        lines: Number of recent log lines to return (default 50, max 500).
-
-    Reads from the daily log file in the logs/ directory.
-    """
+    """Last `lines` (1-500) of the newest Varedura log in logs/."""
     lines_count = min(max(1, lines), 500)
     logs_dir = Path("logs")
     if not logs_dir.exists():
-        return json.dumps({"message": "No logs directory found"}, indent=2)
+        return _j({"message": "No logs directory found"})
 
-    # Find most recent log file
     log_files = sorted(logs_dir.glob("*.log"), reverse=True)
     if not log_files:
-        return json.dumps({"message": "No log files found"}, indent=2)
+        return _j({"message": "No log files found"})
 
     log_file = log_files[0]
     try:
         all_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
         recent = all_lines[-lines_count:]
-        return json.dumps(
+        return _j(
             {
                 "file": str(log_file),
                 "total_lines": len(all_lines),
                 "returned_lines": len(recent),
                 "content": "\n".join(recent),
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=2)
+        return _j({"error": str(e)})
 
 
 # ---------------------------------------------------------------------------
