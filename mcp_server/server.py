@@ -263,28 +263,41 @@ def disk_cleanup(
     clean: bool = False,
     confirmed: bool = False,
     allow_extra: bool = False,
+    temp_days: int = 7,
 ) -> str:
-    """BleachBit cleanup. Default: preview only (bytes and files it would free) for the safe
-    list: temp files, logs, thumbnails, browser/app caches, crash reports. Cookies,
-    passwords, history and sessions are always refused. clean=true deletes and needs
-    confirmed=true; cleaners outside the safe list need allow_extra=true."""
+    """Cleanup with BleachBit plus old temp files. Default: preview only (bytes and files it
+    would free) for the safe list: logs, thumbnails, browser/app caches, crash reports, and
+    temp files untouched for `temp_days` days (0 skips them; recent ones are never deleted).
+    Cookies, passwords, history and sessions are always refused. clean=true deletes and
+    needs confirmed=true; cleaners outside the safe list need allow_extra=true."""
     exe = disk_tools.find_bleachbit()
+    available = disk_tools.list_cleaners(exe) if exe else set()
+    accepted, rejected = disk_tools.check_cleaners(cleaners, available, allow_extra) if exe else ([], [])
     if not exe:
-        return _j({"error": "BleachBit not found (install: winget install BleachBit.BleachBit)"})
-    available = disk_tools.list_cleaners(exe)
-    accepted, rejected = disk_tools.check_cleaners(cleaners, available, allow_extra)
-    if not accepted:
+        rejected = ["BleachBit not found (install: winget install BleachBit.BleachBit)"]
+    use_temp = temp_days > 0 and cleaners is None
+    if not accepted and not use_temp:
         return _j({"executed": False, "rejected": rejected})
     if clean and not confirmed:
-        return _confirmation_required("disk_cleanup", [f"BleachBit --clean {name}" for name in accepted])
-    summary = disk_tools.run_bleachbit(exe, accepted, clean=clean)
+        actions = [f"BleachBit --clean {name}" for name in accepted]
+        if use_temp:
+            actions.append(f"Delete temp files not modified for {temp_days} days")
+        return _confirmation_required("disk_cleanup", actions)
+
+    parts = {}
+    if accepted:
+        parts["bleachbit"] = disk_tools.run_bleachbit(exe, accepted, clean=clean)
+    if use_temp:
+        parts["old_temp"] = disk_tools.clean_old_temp(temp_days, delete=clean)
+    total = sum(part["bytes"] for part in parts.values())
     return _j(
         {
             "executed": clean,
             "mode": "clean" if clean else "preview",
+            "gb": round(total / disk_tools.GB, 2),
             "cleaners": accepted,
             "rejected": rejected or None,
-            **summary,
+            **parts,
         }
     )
 
