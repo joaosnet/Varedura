@@ -39,7 +39,7 @@ uv run python -m mcp_server
 | `get_logs` | `get_logs(lines: int = 50) -> str` | Lê as últimas `lines` linhas (limitado entre `1` e `500`) do arquivo `*.log` mais recente em `logs/` |
 | `disk_overview` | `disk_overview() -> str` | Discos internos com tamanho, GB livres e % livre; discos USB (HD externo) ficam de fora |
 | `disk_top` | `disk_top(path="C:\\", top=15, refresh=False) -> str` | Maiores subpastas de `path` (GB alocados, arquivos) a partir de uma varredura do WizTree (`/admin=0`, só pastas). A varredura (~2 min) fica em cache por 60 min em `%LOCALAPPDATA%\varedura\disk`, então descer nas pastas é instantâneo |
-| `disk_cleanup` | `disk_cleanup(cleaners=None, clean=False, confirmed=False, allow_extra=False) -> str` | BleachBit: por padrão só pré-visualiza (bytes e arquivos) a lista segura (temporários, logs, miniaturas, caches de navegadores e apps, relatórios de falha). Cookies, senhas, histórico e sessões são sempre recusados; `clean=True` exige `confirmed=True` |
+| `disk_cleanup` | `disk_cleanup(cleaners=None, clean=False, confirmed=False, allow_extra=False, temp_days=7) -> str` | BleachBit + temporários antigos: por padrão só pré-visualiza (bytes e arquivos) a lista segura (logs, miniaturas, caches de navegadores e apps, relatórios de falha) e os arquivos da pasta Temp sem mudança há `temp_days` dias (padrão 7). O `system.tmp` do BleachBit fica fora porque esvazia o Temp inteiro, inclusive arquivos em uso. Cookies, senhas, histórico e sessões são sempre recusados; `clean=True` exige `confirmed=True` |
 
 ---
 

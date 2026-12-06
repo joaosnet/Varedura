@@ -185,7 +185,8 @@ BLEACHBIT_CANDIDATES = (
 # Caches, temporary files and crash reports: everything here is rebuilt by the programs
 # themselves, and no cookie, password, history, session or user file is touched.
 SAFE_CLEANERS = (
-    "system.tmp",
+    # "system.tmp" is left out on purpose: it empties %TEMP% including files that running
+    # programs (and agents) are using right now. Old temp files go through clean_old_temp().
     "system.logs",
     "windows_explorer.thumbnails",
     "google_chrome.cache",
@@ -211,6 +212,36 @@ FORBIDDEN = re.compile(
     r"|empty_space|memory_dump|custom|clipboard|chat_logs|recent|mru|backup|deepscan\.(venv|node_modules|backup)",
     re.IGNORECASE,
 )
+
+
+def temp_dirs() -> list[Path]:
+    dirs = [Path(os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp")]
+    if sys.platform == "win32":
+        dirs.append(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Temp")
+    return [d for d in dict.fromkeys(dirs) if d.is_dir()]
+
+
+def clean_old_temp(days: int = 7, delete: bool = False, roots: list[Path] | None = None) -> dict:
+    """Files in the temp folders not modified for [days] days. Recent files, which a running
+    program may still use, are never touched. With delete=False it only measures."""
+    cutoff = time.time() - days * 86400
+    size = files = 0
+    for root in roots if roots is not None else temp_dirs():
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False, onerror=lambda e: None):
+            for name in filenames:
+                path = Path(dirpath, name)
+                try:
+                    stat = path.stat()
+                    if stat.st_mtime >= cutoff:
+                        continue
+                    if delete:
+                        path.unlink()
+                    size += stat.st_size
+                    files += 1
+                except OSError:
+                    continue  # locked or no permission: leave it
+    # Folders are kept: an empty folder costs nothing and may belong to a running program.
+    return {"bytes": size, "gb": round(size / GB, 2), "files": files}
 
 
 def find_bleachbit() -> str | None:

@@ -37,7 +37,8 @@ def test_cleaner_policy_keeps_personal_data_out():
     available = {"system.tmp", "google_chrome.cache", "google_chrome.cookies", "google_chrome.passwords",
                  "system.recycle_bin", "deepscan.venv"}
     accepted, rejected = dt.check_cleaners(None, available, allow_extra=False)
-    assert accepted == ["system.tmp", "google_chrome.cache"]
+    # system.tmp empties %TEMP% including files in use: never part of the default list.
+    assert accepted == ["google_chrome.cache"]
     assert rejected == []
 
     accepted, rejected = dt.check_cleaners(
@@ -59,23 +60,45 @@ def test_bleachbit_summary_in_portuguese_and_english():
     assert dt.parse_bleachbit_summary(en)["bytes"] == 512400000
 
 
+def test_old_temp_files_go_recent_ones_stay(tmp_path):
+    import os
+    import time
+
+    old = tmp_path / "old.log"
+    old.write_bytes(b"x" * 100)
+    stamp = time.time() - 10 * 86400
+    os.utime(old, (stamp, stamp))
+    (tmp_path / "task").mkdir()
+    recent = tmp_path / "task" / "running.output"
+    recent.write_bytes(b"y" * 50)
+
+    preview = dt.clean_old_temp(7, delete=False, roots=[tmp_path])
+    assert preview["files"] == 1 and preview["bytes"] == 100 and old.exists()
+
+    dt.clean_old_temp(7, delete=True, roots=[tmp_path])
+    assert not old.exists() and recent.exists() and (tmp_path / "task").is_dir()
+
+
 def test_mcp_cleanup_needs_confirmation_and_previews_by_default(monkeypatch):
-    calls = []
+    calls, temp_calls = [], []
     monkeypatch.setattr(dt, "find_bleachbit", lambda: "bb.exe")
-    monkeypatch.setattr(dt, "list_cleaners", lambda exe: {"system.tmp", "google_chrome.cookies"})
+    monkeypatch.setattr(dt, "list_cleaners", lambda exe: {"google_chrome.cache", "google_chrome.cookies"})
     monkeypatch.setattr(dt, "run_bleachbit", lambda exe, c, clean: calls.append(clean) or {"bytes": 1, "gb": 0.0, "files": 1})
+    monkeypatch.setattr(dt, "clean_old_temp", lambda days, delete: temp_calls.append(delete) or {"bytes": 2, "gb": 0.0, "files": 1})
 
     blocked = json.loads(server.disk_cleanup(clean=True))
-    assert blocked["requires_confirmation"] is True and calls == []
+    assert blocked["requires_confirmation"] is True and calls == [] and temp_calls == []
+    assert any("7 days" in action for action in blocked["actions"])
 
     preview = json.loads(server.disk_cleanup())
-    assert preview["mode"] == "preview" and preview["cleaners"] == ["system.tmp"] and calls == [False]
+    assert preview["mode"] == "preview" and preview["cleaners"] == ["google_chrome.cache"]
+    assert calls == [False] and temp_calls == [False] and preview["old_temp"]["bytes"] == 2
 
     refused = json.loads(server.disk_cleanup(cleaners=["google_chrome.cookies"], clean=True, confirmed=True))
     assert refused["executed"] is False and calls == [False]
 
     done = json.loads(server.disk_cleanup(clean=True, confirmed=True))
-    assert done["executed"] is True and calls == [False, True]
+    assert done["executed"] is True and calls == [False, True] and temp_calls == [False, True]
 
 
 def test_mcp_answers_are_compact(monkeypatch):

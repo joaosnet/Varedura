@@ -127,9 +127,9 @@
     "semantic_hash": "dcb87f4f32c3ce33528b502661838717"
   },
   "mcp_server/server.py": {
-    "mtime": 1796571219.7470913,
-    "seen": 1796571633.9133837,
-    "ast_hash": "b4f175497e8cf3c2f7897d25568118c4",
+    "mtime": 1796572591.4890819,
+    "seen": 1796572627.4301522,
+    "ast_hash": "f1fce95b627d6f1ab3edddbffc2a22ce",
     "semantic_hash": ""
   },
   "monitor/__init__.py": {
@@ -553,9 +553,9 @@
     "semantic_hash": ""
   },
   "AGENTS.md": {
-    "mtime": 1796571564.7636418,
-    "seen": 1796571633.91377,
-    "ast_hash": "24e12f76bb1bf45da785c8fd1060af78",
+    "mtime": 1796572380.0595913,
+    "seen": 1796572627.430307,
+    "ast_hash": "95f8ee2170b6e3775d437a520cb1d0ff",
     "semantic_hash": ""
   },
   "CLAUDE.md": {
@@ -565,14 +565,14 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1796571564.761536,
-    "seen": 1796571633.9137738,
+    "mtime": 1796572380.0615997,
+    "seen": 1796572627.4303098,
     "ast_hash": "40c8d40cfdcc05a0009ef1d57e2f5f3b",
     "semantic_hash": ""
   },
   "README.pt-BR.md": {
-    "mtime": 1796571564.7626295,
-    "seen": 1796571633.9137774,
+    "mtime": 1796572380.0625992,
+    "seen": 1796572627.4303114,
     "ast_hash": "793a5ec2693980dde00aabb49cb26edf",
     "semantic_hash": ""
   },
@@ -607,9 +607,9 @@
     "semantic_hash": ""
   },
   "docs/mcp.md": {
-    "mtime": 1796571564.7646415,
-    "seen": 1796571633.9137928,
-    "ast_hash": "d4010f0ddebc81420edd68d728b35c20",
+    "mtime": 1796572608.0940826,
+    "seen": 1796572627.4303215,
+    "ast_hash": "517ddf381be476a4ee3985f420c37248",
     "semantic_hash": ""
   },
   "docs/rede.md": {
@@ -787,15 +787,15 @@
     "semantic_hash": ""
   },
   "tests/test_disk_tools.py": {
-    "mtime": 1796571185.4003916,
-    "seen": 1796571633.913612,
-    "ast_hash": "66c361e117fdb3ca8415c3da437b5c27",
+    "mtime": 1796572604.031994,
+    "seen": 1796572627.4302337,
+    "ast_hash": "c452b5dfc0b8cac15268536ba14f5794",
     "semantic_hash": ""
   },
   "varedura/disk_tools.py": {
-    "mtime": 1796571224.7866094,
-    "seen": 1796571633.9137592,
-    "ast_hash": "1aa7f3729d119e0ecee67a6a44282bf4",
+    "mtime": 1796572582.6018026,
+    "seen": 1796572627.4303005,
+    "ast_hash": "f8ff9339398bb2458439e3d42119a126",
     "semantic_hash": ""
   }
 }
